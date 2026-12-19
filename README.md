@@ -1,5 +1,7 @@
 # tribox-anticooldown-kit
 
+[![CI](https://github.com/xuyi3258-byte/tribox-anticooldown-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/xuyi3258-byte/tribox-anticooldown-kit/actions/workflows/ci.yml)
+
 [English](README.en.md) · 中文（本文）
 
 免费云机器多机轮班防撞冷却工具包：让 2~5 台「闲置会暂停、连跑有上限、超限进冷却」的机器轮流值班，**永远不要同时冷却**。

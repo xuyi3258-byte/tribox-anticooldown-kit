@@ -1,5 +1,7 @@
 # tribox-anticooldown-kit
 
+[![CI](https://github.com/xuyi3258-byte/tribox-anticooldown-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/xuyi3258-byte/tribox-anticooldown-kit/actions/workflows/ci.yml)
+
 [中文](README.md) · English (this file, abridged — the Chinese README is authoritative)
 
 Anti-cooldown rotation kit for free-tier hosts: rotate 2–5 machines that
