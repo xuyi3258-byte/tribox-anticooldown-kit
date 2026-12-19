@@ -45,7 +45,15 @@ def build_adapter(cfg: dict):
     platform = cfg.get("platform") or {}
     if platform.get("type", "instabox") == "generic_http":
         from generic_http_adapter import GenericHttpAdapter
-        return GenericHttpAdapter.from_config(cfg)
+        pcfg = {k: v for k, v in platform.items()
+                if k not in ("type", "api_base_env")}
+        if not pcfg.get("base_url") and platform.get("api_base_env"):
+            pcfg["base_url"] = os.environ.get(platform["api_base_env"], "")
+        paths = dict(pcfg.get("paths") or {})
+        if "state" in paths and "get_state" not in paths:
+            paths["get_state"] = paths.pop("state")
+            pcfg["paths"] = paths
+        return GenericHttpAdapter.from_config(pcfg)
     from instabox_adapter import adapter_from_env
     return adapter_from_env()
 
@@ -88,7 +96,7 @@ def cmd_init(args) -> int:
             "api_base_env": "PLATFORM_API_BASE",
             "api_key_env": "PLATFORM_API_KEY",
             "auth_header": "Authorization", "auth_prefix": "Bearer ",
-            "paths": {"state": "/machines/{machine_id}",
+            "paths": {"get_state": "/machines/{machine_id}",
                       "resume": "/machines/{machine_id}/resume",
                       "suspend": "/machines/{machine_id}/suspend",
                       "start": "/machines/{machine_id}/start"},

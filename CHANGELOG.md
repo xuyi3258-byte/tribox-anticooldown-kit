@@ -5,6 +5,12 @@
 
 ## Unreleased
 
+- 修复 `keeper_main.py` generic 平台 `--check` 必报错：
+  `platform` 段先剥离 `type`/`api_base_env`、由 env 补
+  `base_url`、`paths.state` 兼容映射为 `get_state` 后再
+  传 `GenericHttpAdapter.from_config`；`--init` 模板
+  路径键同步改 `get_state`。
+
 - 开箱即用版：入口 `examples/keeper_main.py` 提供 `--init`
   （生成 `config.json` + `.env` 模板）、`--check` 只读验证、
   默认影子运行（主循环/`--once`）、确认后 `--execute`；
