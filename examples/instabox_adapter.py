@@ -7,7 +7,32 @@ path, header and field against the provider's current API documentation
 before pointing this at real machines, and run the keeper in shadow
 mode (``plan()`` only, log what it would do) for 1-2 weeks first.
 
-Configuration is environment-only.  Nothing real belongs in code:
+Configuration is environment-only.  Nothing real belongs in code.
+
+Multi-account (the usual case: one machine per provider account, so a
+single API key cannot see -- let alone control -- the other machines):
+
+    ACCOUNT_A_API_KEY     account A's key (secret store / env only)
+    ACCOUNT_A_MACHINE_ID  the machine that belongs to account A
+    ACCOUNT_A_API_BASE    optional per-account API base; falls back to
+                          the shared INSTABOX_API_BASE below
+    ACCOUNT_B_API_KEY / ACCOUNT_B_MACHINE_ID [/ ACCOUNT_B_API_BASE]
+    ACCOUNT_C_API_KEY / ACCOUNT_C_MACHINE_ID [/ ACCOUNT_C_API_BASE]
+    ... any ACCOUNT_<LABEL>_... labels work; <LABEL> is [A-Z0-9]+.
+    ACCOUNT_A_MACHINE_IDS (plural, comma-separated) is also accepted
+    for an account that owns several machines.
+
+:class:`MultiAccountAdapter` routes every call by an explicit
+machine -> account mapping built from that config.  A machine id that
+is not in the mapping, or that is presented to the wrong account, is
+rejected *before* any network call -- it never tries the other
+accounts' keys "to see which one works".  One account's outage, wrong
+key or rate limit marks only that account's machines ``unknown`` in
+:meth:`MultiAccountAdapter.get_all_states`; the other accounts keep
+reporting normally.
+
+Legacy single-account config (all machines under one key) still works
+via :class:`InstaBoxAdapter` directly:
 
     INSTABOX_API_BASE     e.g. https://api.example.com   (no default:
                           you must set it, so a forgotten config fails
@@ -18,6 +43,13 @@ Configuration is environment-only.  Nothing real belongs in code:
                           for your real ids
     INSTABOX_TIMEOUT_SECONDS   optional, default 10, capped at 30
     INSTABOX_MAX_ATTEMPTS      optional, default 3, capped at 3
+
+Use :func:`adapter_from_env` to get whichever shape is configured
+(multi-account wins if any ``ACCOUNT_*`` variable is present).
+Migration: split the old single key into per-account keys and move
+each machine id under its owning account; nothing else changes,
+because ``MultiAccountAdapter`` exposes the same
+get_state/resume/suspend/start interface as the single adapter.
 
 Fail-Closed contract (the whole point of this kit):
 
@@ -43,6 +75,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -132,6 +165,7 @@ class InstaBoxAdapter:
         max_attempts: Optional[int] = None,
         opener: Optional[Callable[..., Any]] = None,
         sleep: Callable[[float], None] = time.sleep,
+        allowed_machine_ids: Optional[Any] = None,
     ) -> None:
         # Explicit arguments win (tests); otherwise environment only.
         self._base = (api_base or _require_env("INSTABOX_API_BASE")).rstrip("/")
@@ -150,6 +184,29 @@ class InstaBoxAdapter:
         self._max_attempts = min(max(attempts, 1), 3)
         self._opener = opener or urllib.request.build_opener(_NoRedirect()).open
         self._sleep = sleep
+        # Optional allowlist binding this client to its own account's
+        # machines.  MultiAccountAdapter always sets it, so even a
+        # direct call on the wrong account's client is rejected before
+        # any network traffic -- a machine id is never presented to a
+        # key that does not own it.
+        if allowed_machine_ids is None:
+            self._allowed: Optional[frozenset] = None
+        else:
+            allowed = frozenset(
+                str(mid).strip() for mid in allowed_machine_ids if str(mid).strip()
+            )
+            if not allowed:
+                raise PlatformUnknownError(
+                    "allowed_machine_ids is empty; refusing to run (fail-closed)"
+                )
+            self._allowed = allowed
+
+    def _check_allowed(self, machine_id: str) -> None:
+        if self._allowed is not None and machine_id not in self._allowed:
+            raise PlatformUnknownError(
+                f"machine {machine_id!r} does not belong to this account; "
+                "refusing cross-account call (fail-closed)"
+            )
 
     # -- transport -----------------------------------------------------
 
@@ -225,6 +282,7 @@ class InstaBoxAdapter:
 
     def get_state(self, machine_id: str) -> str:
         """Return running / suspended / cooldown / down, or raise."""
+        self._check_allowed(machine_id)
         quoted = urllib.parse.quote(machine_id, safe="")
         payload = self._call("GET", f"/v1/machines/{quoted}")
         return self._extract_state(payload, machine_id)
@@ -260,6 +318,7 @@ class InstaBoxAdapter:
         return _STATE_ALIASES[raw]
 
     def _action(self, machine_id: str, action: str) -> None:
+        self._check_allowed(machine_id)
         quoted = urllib.parse.quote(machine_id, safe="")
         # One key per logical action, reused across bounded retries.
         self._call(
@@ -278,12 +337,239 @@ class InstaBoxAdapter:
         self._action(machine_id, "start")
 
 
+_ACCOUNT_ENV_RE = re.compile(
+    r"^ACCOUNT_([A-Z0-9]+)_(API_KEY|API_BASE|MACHINE_ID|MACHINE_IDS)$"
+)
+# The ACCOUNT_<LABEL>_ prefix is reserved for this adapter.  A variable
+# like ACCOUNT_C_KEY (typo for ACCOUNT_C_API_KEY) must fail closed,
+# not silently drop account C while A and B start up unmanaged.
+_ACCOUNT_PREFIX_RE = re.compile(r"^ACCOUNT_[A-Z0-9]+_")
+
+
+def _account_labels_from_env() -> set[str]:
+    labels: set[str] = set()
+    for name in os.environ:
+        match = _ACCOUNT_ENV_RE.match(name)
+        if match:
+            labels.add(match.group(1))
+        elif _ACCOUNT_PREFIX_RE.match(name):
+            raise PlatformUnknownError(
+                f"unrecognised account environment variable {name!r}; "
+                "expected ACCOUNT_<LABEL>_API_KEY / _MACHINE_ID / "
+                "_MACHINE_IDS / _API_BASE (fail-closed)"
+            )
+    return labels
+
+
+class MultiAccountAdapter:
+    """One :class:`InstaBoxAdapter` per provider account, routed by an
+    explicit machine -> account mapping.
+
+    Same interface as the single-account adapter, so the keeper does
+    not care which shape it is holding.  Routing rules (fail-closed):
+
+    * A machine id missing from the mapping raises immediately.  The
+      adapter never probes other accounts to find out who owns it.
+    * :meth:`get_state_for_account` (and the per-account clients'
+      own allowlists) reject a machine presented to the wrong account
+      before any network call.
+    * :meth:`get_all_states` isolates failures per account: a dead
+      API, wrong key (401/403) or rate limit (429) on account A
+      yields ``"unknown"`` for A's machines only; B and C still
+      report.  ``"unknown"`` is NOT a keeper state -- treat it as
+      ``api_ok=False`` for that machine and touch nothing.
+    """
+
+    def __init__(
+        self,
+        accounts: dict[str, InstaBoxAdapter],
+        machine_to_account: dict[str, str],
+    ) -> None:
+        if not accounts:
+            raise PlatformUnknownError("no accounts configured (fail-closed)")
+        if len(machine_to_account) < 2:
+            raise PlatformUnknownError(
+                "at least 2 machines must be mapped (fail-closed)"
+            )
+        for machine_id, label in machine_to_account.items():
+            if not isinstance(machine_id, str) or not machine_id.strip():
+                raise PlatformUnknownError("empty/non-string machine id in mapping")
+            if label not in accounts:
+                raise PlatformUnknownError(
+                    f"machine {machine_id!r} maps to unconfigured "
+                    f"account {label!r} (fail-closed)"
+                )
+        unmapped = set(accounts) - set(machine_to_account.values())
+        if unmapped:
+            raise PlatformUnknownError(
+                f"accounts with no machines mapped: {sorted(unmapped)} "
+                "(partial config; fail-closed)"
+            )
+        self._accounts = dict(accounts)
+        self._machine_to_account = dict(machine_to_account)
+
+    # -- introspection ---------------------------------------------------
+
+    @property
+    def machine_ids(self) -> list[str]:
+        return sorted(self._machine_to_account)
+
+    def account_of(self, machine_id: str) -> str:
+        try:
+            return self._machine_to_account[machine_id]
+        except KeyError:
+            raise PlatformUnknownError(
+                f"machine {machine_id!r} is not in the machine->account "
+                "mapping; refusing to guess its owner (fail-closed)"
+            ) from None
+
+    def _client_for(self, machine_id: str) -> InstaBoxAdapter:
+        return self._accounts[self.account_of(machine_id)]
+
+    # -- PlatformClient interface ----------------------------------------
+
+    def get_state(self, machine_id: str) -> str:
+        return self._client_for(machine_id).get_state(machine_id)
+
+    def get_state_for_account(self, account_label: str, machine_id: str) -> str:
+        """Explicit-account variant: cross-account ids are rejected."""
+        owner = self.account_of(machine_id)
+        if owner != account_label:
+            raise PlatformUnknownError(
+                f"machine {machine_id!r} belongs to account {owner!r}, "
+                f"not {account_label!r}; refusing cross-account call"
+            )
+        return self._accounts[owner].get_state(machine_id)
+
+    def get_all_states(self) -> dict[str, str]:
+        """Per-machine states with per-account failure isolation.
+
+        Values are keeper states, or ``"unknown"`` for machines whose
+        account API failed (outage / wrong key / rate limit).  One
+        account's failure never masks or blocks the others.
+        """
+        states: dict[str, str] = {}
+        for machine_id in self.machine_ids:
+            try:
+                states[machine_id] = self.get_state(machine_id)
+            except Exception:
+                # PlatformUnknownError is the expected path; anything
+                # else (a custom opener raising its own error type, a
+                # stdlib surprise) must still isolate to this machine
+                # as "unknown" instead of losing every account's
+                # state.  BaseException (KeyboardInterrupt etc.) is
+                # deliberately NOT caught.  "unknown" => api_ok=False
+                # for that machine; never feed it to state matching
+                # as if it were a real state.
+                states[machine_id] = "unknown"
+        return states
+
+    def resume(self, machine_id: str) -> None:
+        self._client_for(machine_id).resume(machine_id)
+
+    def suspend(self, machine_id: str) -> None:
+        self._client_for(machine_id).suspend(machine_id)
+
+    def start(self, machine_id: str) -> None:
+        self._client_for(machine_id).start(machine_id)
+
+    # -- construction ------------------------------------------------------
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        opener_factory: Optional[Callable[[str], Callable[..., Any]]] = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> "MultiAccountAdapter":
+        """Build from ACCOUNT_<LABEL>_API_KEY / _MACHINE_ID(S) env vars.
+
+        ``opener_factory(label)`` may supply a per-account opener
+        (tests); production leaves it None.  Partial config -- a label
+        with a key but no machine, a machine but no key, the same
+        machine under two accounts -- raises instead of guessing.
+        """
+        labels = _account_labels_from_env()
+        if not labels:
+            raise PlatformUnknownError(
+                "no ACCOUNT_<LABEL>_API_KEY / _MACHINE_ID variables set"
+            )
+        shared_base = os.environ.get("INSTABOX_API_BASE", "").strip() or None
+        accounts: dict[str, InstaBoxAdapter] = {}
+        machine_to_account: dict[str, str] = {}
+        for label in sorted(labels):
+            api_key = _require_env(f"ACCOUNT_{label}_API_KEY")
+            machine_ids: list[str] = []
+            single = os.environ.get(f"ACCOUNT_{label}_MACHINE_ID", "").strip()
+            if single:
+                machine_ids.append(_require_env(f"ACCOUNT_{label}_MACHINE_ID"))
+            plural = os.environ.get(f"ACCOUNT_{label}_MACHINE_IDS", "").strip()
+            if plural:
+                machine_ids.extend(
+                    part.strip()
+                    for part in _require_env(f"ACCOUNT_{label}_MACHINE_IDS").split(",")
+                    if part.strip()
+                )
+            if not machine_ids:
+                raise PlatformUnknownError(
+                    f"ACCOUNT_{label}_MACHINE_ID is not set; partial "
+                    "account config (fail-closed)"
+                )
+            for machine_id in machine_ids:
+                if machine_id in machine_to_account:
+                    raise PlatformUnknownError(
+                        f"machine {machine_id!r} is configured under both "
+                        f"{machine_to_account[machine_id]!r} and {label!r}; "
+                        "ambiguous ownership (fail-closed)"
+                    )
+                machine_to_account[machine_id] = label
+            per_account_base = os.environ.get(
+                f"ACCOUNT_{label}_API_BASE", ""
+            ).strip()
+            if per_account_base:
+                api_base: Optional[str] = _require_env(f"ACCOUNT_{label}_API_BASE")
+            elif shared_base:
+                api_base = _require_env("INSTABOX_API_BASE")
+            else:
+                api_base = None  # constructor raises, fail-closed
+            accounts[label] = InstaBoxAdapter(
+                api_base=api_base,
+                api_key=api_key,
+                opener=opener_factory(label) if opener_factory else None,
+                sleep=sleep,
+                allowed_machine_ids=machine_ids,
+            )
+        return cls(accounts, machine_to_account)
+
+
+def adapter_from_env() -> Any:
+    """Multi-account if any ACCOUNT_* var is set, else legacy single.
+
+    Both shapes expose get_state/resume/suspend/start.  The legacy
+    single-account client is bound to INSTABOX_MACHINE_IDS as an
+    allowlist when that variable is present.
+    """
+    if _account_labels_from_env():
+        return MultiAccountAdapter.from_env()
+    allowed = None
+    if os.environ.get("INSTABOX_MACHINE_IDS", "").strip():
+        allowed = machine_ids_from_env()
+    return InstaBoxAdapter(allowed_machine_ids=allowed)
+
+
 if __name__ == "__main__":  # pragma: no cover - manual smoke check
     # Read-only smoke check: prints each configured machine's state.
-    # It never resumes/suspends anything.
-    adapter = InstaBoxAdapter()
-    for mid in machine_ids_from_env():
-        try:
-            print(mid, adapter.get_state(mid))
-        except PlatformUnknownError as exc:
-            print(mid, "UNKNOWN:", exc)
+    # It never resumes/suspends anything.  This is step 1 of the
+    # real-API verification in the README: get_state only, compare
+    # against the provider console, then shadow-run before enabling
+    # any write operation.
+    adapter = adapter_from_env()
+    if isinstance(adapter, MultiAccountAdapter):
+        for mid, state in adapter.get_all_states().items():
+            print(mid, f"(account {adapter.account_of(mid)})", state)
+    else:
+        for mid in machine_ids_from_env():
+            try:
+                print(mid, adapter.get_state(mid))
+            except PlatformUnknownError as exc:
+                print(mid, "UNKNOWN:", exc)

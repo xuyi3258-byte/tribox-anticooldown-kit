@@ -16,9 +16,12 @@ see the README safety section.
 This is a skeleton: ``PlatformClient`` is an interface placeholder.
 Implement it against your provider's API, reading credentials from
 environment variables only -- never from config files or code.  An
-InstaBox-shaped example lives in ``examples/instabox_adapter.py``;
-verify its endpoints/fields against your provider's current docs and
-shadow-run before trusting it with real machines.
+InstaBox-shaped example lives in ``examples/instabox_adapter.py``
+(including ``MultiAccountAdapter`` for the usual one-account-per-
+machine free-tier shape, routed by an explicit machine -> account
+mapping with cross-account calls rejected); verify its
+endpoints/fields against your provider's current docs, read-only
+first, and shadow-run before trusting it with real machines.
 """
 
 from __future__ import annotations

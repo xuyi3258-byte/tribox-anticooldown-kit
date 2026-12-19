@@ -14,21 +14,25 @@
   },
   "machines": [
     {
+      "account": "A",
       "base_url": "https://machine-a.example.com",
       "id": "machine-a",
       "role": "service"
     },
     {
+      "account": "B",
       "base_url": "https://machine-b.example.com",
       "id": "machine-b",
       "role": "service"
     },
     {
+      "account": "C",
       "base_url": "https://machine-c.example.com",
       "id": "machine-c",
       "role": "coordinator"
     }
   ],
+  "_machines_comment": "account is the ACCOUNT_<LABEL> env prefix owning this machine (one provider account per machine is the usual free-tier shape); API keys come from environment variables only, never this file.",
   "pad_skip": {
     "_comment": "pad_minutes: hand over this long before the run cap. guard_minutes: coordinator heavy work only in the middle of a shift, this far from either handover.",
     "guard_minutes": 45,
@@ -37,7 +41,7 @@
   "prewarm_minutes": 5,
   "run_cap_minutes": 120,
   "sentinel": {
-    "_comment": "Token is read from the SENTINEL_TOKEN environment variable / secret binding, never from this file.",
+    "_comment": "Token is read from the SENTINEL_TOKEN environment variable / secret binding, never from this file. SENTINEL_MODE=probe_only (default: no provider credential, records needsWake) or wake (implement wakeMachine, credential only as a Worker secret).",
     "base_url": "https://sentinel.example.com",
     "enabled": false
   },

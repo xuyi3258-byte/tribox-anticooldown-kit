@@ -138,6 +138,7 @@ keeper 是唯一能 resume/suspend 的执行者，它自己必须相对常驻，
 ```bash
 # 1. 跑测试与模拟, 先确认原理在你的机器上成立
 python3 -m unittest discover -s tests -v
+node --test tests/sentinel.test.mjs   # 哨兵测试 (需 Node, 无网络)
 python3 sim/sim_n.py            # 约 12 秒, 结果写入 sim/RESULTS.md
 
 # 2. 复制配置, 把占位符换成你自己的机器 (密钥不要写进配置文件!)
@@ -156,9 +157,45 @@ cp config.example.json config.json
 #    交班后 5 分钟主动 suspend 旧值班机重置其运行钟
 ```
 
+### 三个账号三台机器：多账号适配器（常见情况）
+
+很多免费档是一人一账号一台机器，三台机器分属三个账号——**一把 API Key 管不了三台**，旧版单账号配置（`INSTABOX_API_KEY` + `INSTABOX_MACHINE_IDS`）在这种结构下根本跑不通。适配器现在支持每账号独立凭据，按显式的 machine → account 映射路由：
+
+```bash
+# 每账号一把 key + 它名下的机器; API 地址可共享, 也可每账号单独设
+export INSTABOX_API_BASE="https://api.example.com"   # 占位, 换成平台真实地址
+export ACCOUNT_A_API_KEY="..."        # 只进 env/secret, 永不进仓库
+export ACCOUNT_A_MACHINE_ID="machine-a"
+export ACCOUNT_B_API_KEY="..."
+export ACCOUNT_B_MACHINE_ID="machine-b"
+export ACCOUNT_C_API_KEY="..."
+export ACCOUNT_C_MACHINE_ID="machine-c"
+# 可选: ACCOUNT_A_API_BASE 覆盖共享地址; ACCOUNT_A_MACHINE_IDS=a1,a2
+# 表示一个账号名下多台机器
+python3 examples/instabox_adapter.py  # 只读冒烟: 打印每台状态, 不唤醒不暂停
+```
+
+隔离规矩（都有单元测试覆盖）：
+
+- **跨账号拒绝**：机器 ID 不在映射里、或拿 A 账号的 client 查 B 的机器，网络调用之前就抛错。适配器**绝不**拿其他账号的 key 挨个试「哪个能查到」。
+- **单账号故障隔离**：A 账号 API 挂了、key 填错（401）、被限流（429），`get_all_states()` 只把 A 的机器标 `unknown`，B/C 照常报告。`unknown` 不是 keeper 状态，按 `api_ok=False` 处理、什么都不碰。
+- **配置不全 Fail-Closed**：有 key 没机器、同一台机器配了两个账号、占位符没换——直接拒绝运行，不猜。`ACCOUNT_<LABEL>_` 前缀为本适配器保留，变量名打错（如 `ACCOUNT_C_KEY`）也会直接报错，不会静默丢掉 C 账号；别拿这个前缀给其他程序用。
+- **单账号兼容**：三台真在同一账号下时，旧 `INSTABOX_API_KEY` 配置照常可用；迁移就是把 key 拆到各账号、机器 ID 挪到所属账号下，keeper 接口不变（`adapter_from_env()` 自动选形状）。
+
+### 真实 API 验证：先只读，再影子，最后才写
+
+适配器里的端点路径、鉴权头、状态字段是**泛化示例形状，未经任何平台官方背书，也没有拿真实账号验证过**；单元测试用的是假响应，只能证明程序逻辑，不能证明真实 API 长这样。接真实机器前按顺序来，一步都别跳：
+
+1. **对文档**：拿平台最新 API 文档逐项核对端点、鉴权方式、状态字段与取值，改适配器里不一致的地方；文档没写的行为不要假设。
+2. **只读验证**：平台支持只读 key 就先用只读 key。只跑 `get_state`（上面的冒烟命令就是），逐台与平台控制台显示的状态对照；故意填错一把 key、查一个不存在的机器 ID，确认得到的是抛错/`unknown`，而不是猜出来的状态。
+3. **影子运行 1~2 周**：keeper 只记录「本会做什么」、不执行，与真实值班状态对照，分歧归零才算过。
+4. **小步打开写操作**：先在一台非值班机器、有人盯着的窗口手动验证一次 resume/suspend 的真实效果与状态回读，再打开自动执行；保留随时关回影子模式的开关。
+
+跳过只读+影子直接打开写操作，等于拿三台机器的冷却相位做实验。
+
 协调机部署窗口：协调机永远不当值班机，所以「等它值班时补 pending」的规则对它不成立，pending 会永远卡住。协调机的部署/重活改走 `coordinator_deploy_window()`：只在班次中间的安全窗执行（离上次交班和下次交班都至少 `guard_minutes`，示例 45 分钟；有效班长被 PAD 压到 105 分钟时窗口只剩第 45–60 分钟），状态未知/冷却/down 或 API 不明时一律等（Fail-Closed）；协调机处于 suspended 时，窗口内 resume 它就是计划内的刷新窗，不算探活。若有效班长 ≤ 2×guard，窗口不存在——要么调小 guard，要么等上限升档后拉长班次，不要硬闯交班点。
 
-哨兵（`sentinel/worker.js`）是可选的最后兜底，二选一：**A 唤醒版**——自己实现 `wakeMachine()` 对接平台 API，平台凭据只放 Worker secret（接受「Worker 被攻破 = 机器被接管」的风险，凭据尽量收窄权限）；**B 无密钥仅探活版**——不设置平台凭据，哨兵只能观察值班机、记录状态，唤醒交给外部 keeper/告警通道。部署到 Cloudflare Workers，绑定 KV 命名空间 `SENTINEL_KV`，用 secret 绑定设置 `SENTINEL_TOKEN`，把机器表换成你的占位配置。它的规矩：KV 与 Cache 两份状态取较新的一份；**所有角色**（含协调机）都受保护、只探值班机；平台状态说 down 时先查 health 再决定是否唤醒（状态可能滞后）；冷启动容忍 + 连续失败阈值后最多唤醒一台；fence 超上限拒绝；公开端点限流，token 只走 `X-Sentinel-Token` 请求头，URL 里带 token 直接拒绝（URL 会进日志）。
+哨兵（`sentinel/worker.js`）是可选的最后兜底，用 `SENTINEL_MODE` 显式二选一：**A 唤醒版（`SENTINEL_MODE=wake`）**——自己实现 `wakeMachine()` 对接平台 API（示例端点同样未经真实 API 验证，按上文只读验证流程走），平台凭据只放 Worker secret；三账号结构下要按账号各绑一把（`PROVIDER_CREDENTIAL_A/B/C`，与机器表里的 `account` 标签对应），某账号没绑凭据时绝不拿其他账号的 key 顶替——一把 key 唤醒不了别人账号的机器，硬试只会 401。接受「Worker 被攻破 = 全部机器被接管」的风险，凭据尽量收窄权限；三账号场景更推荐 B 版，别把三把平台 key 放在第三方 Worker 里；**B 无密钥仅探活版（`SENTINEL_MODE=probe_only`，推荐默认）**——不设置平台凭据，哨兵只观察值班机、记录状态，值班机持续联系不上时在状态里置 `needsWake`（`/status` 可查），唤醒交给外部 keeper/告警通道；即使误绑了凭据，`probe_only` 也拒绝使用。`SENTINEL_MODE` 不设时默认 `probe_only`（最小权限：只绑凭据不会悄悄激活唤醒，必须显式设 `wake`），写了别的值一律 Fail-Closed 不唤醒；唤醒失败有 10 分钟重试冷却，不会拿 cron 锤平台 API。部署到 Cloudflare Workers，绑定 KV 命名空间 `SENTINEL_KV`，用 secret 绑定设置 `SENTINEL_TOKEN`，把机器表换成你的占位配置。它的规矩：KV 与 Cache 两份状态取较新的一份；**所有角色**（含协调机）都受保护、只探值班机；平台状态说 down 时先查 health 再决定是否唤醒（状态可能滞后）；冷启动容忍 + 连续失败阈值后最多唤醒一台；fence 超上限拒绝；公开端点限流，token 只走 `X-Sentinel-Token` 请求头，URL 里带 token 直接拒绝（URL 会进日志）。
 
 ## 配置说明
 
@@ -166,7 +203,7 @@ cp config.example.json config.json
 
 | 字段 | 含义 |
 |---|---|
-| `machines[]` | `id`（占位 `machine-a/b/c`）、`role`（`service` / `coordinator`）、`base_url`（占位 `example.com`） |
+| `machines[]` | `id`（占位 `machine-a/b/c`）、`account`（所属账号的 `ACCOUNT_<LABEL>` env 前缀，如 `A`）、`role`（`service` / `coordinator`）、`base_url`（占位 `example.com`） |
 | `shift_minutes` | 名义班长（示例 180） |
 | `idle_pause_minutes` | 平台闲置暂停阈值（示例 30） |
 | `run_cap_minutes` | 当前连续运行上限（示例 120，升档后改大） |

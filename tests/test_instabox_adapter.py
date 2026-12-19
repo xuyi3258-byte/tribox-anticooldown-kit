@@ -13,7 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "examples"))
 
 from instabox_adapter import (  # noqa: E402
     InstaBoxAdapter,
+    MultiAccountAdapter,
     PlatformUnknownError,
+    adapter_from_env,
     machine_ids_from_env,
 )
 
@@ -121,6 +123,204 @@ class AdapterTests(unittest.TestCase):
         ):
             with self.assertRaises(PlatformUnknownError):
                 machine_ids_from_env()
+
+
+def make_multi(responses_by_label, **kwargs):
+    """Three accounts A/B/C, one machine each, fake openers per account."""
+    calls = {label: [] for label in responses_by_label}
+
+    def factory(label):
+        queue = list(responses_by_label[label])
+
+        def opener(request, timeout=None):
+            calls[label].append(request)
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        return opener
+
+    env = {"INSTABOX_API_BASE": "https://api.invalid"}
+    for label in responses_by_label:
+        env[f"ACCOUNT_{label}_API_KEY"] = f"key-{label.lower()}-not-real"
+        env[f"ACCOUNT_{label}_MACHINE_ID"] = f"machine-{label.lower()}"
+    with mock.patch.dict(os.environ, env, clear=True):
+        adapter = MultiAccountAdapter.from_env(
+            opener_factory=factory, sleep=lambda _s: None
+        )
+    return adapter, calls
+
+
+class MultiAccountTests(unittest.TestCase):
+    def test_routes_each_machine_to_its_own_account_key(self):
+        adapter, calls = make_multi({
+            "A": [FakeResponse(200, {"status": "running"})],
+            "B": [FakeResponse(200, {"status": "paused"})],
+            "C": [FakeResponse(200, {"status": "running"})],
+        })
+        self.assertEqual(adapter.get_all_states(), {
+            "machine-a": "running",
+            "machine-b": "suspended",
+            "machine-c": "running",
+        })
+        for label in "ABC":
+            self.assertEqual(len(calls[label]), 1)
+            self.assertEqual(
+                calls[label][0].get_header("X-api-key"),
+                f"key-{label.lower()}-not-real",
+            )
+            self.assertIn(
+                f"machine-{label.lower()}", calls[label][0].full_url
+            )
+
+    def test_cross_account_machine_rejected_without_network(self):
+        adapter, calls = make_multi({"A": [], "B": [], "C": []})
+        with self.assertRaises(PlatformUnknownError):
+            adapter.get_state_for_account("A", "machine-b")
+        with self.assertRaises(PlatformUnknownError):
+            adapter.resume("machine-zzz")  # not in mapping at all
+        self.assertEqual(calls, {"A": [], "B": [], "C": []})
+
+    def test_bound_client_rejects_other_accounts_machine(self):
+        adapter, calls = make_multi({"A": [], "B": [], "C": []})
+        client_a = adapter._accounts["A"]
+        with self.assertRaises(PlatformUnknownError):
+            client_a.get_state("machine-b")
+        with self.assertRaises(PlatformUnknownError):
+            client_a.suspend("machine-c")
+        self.assertEqual(calls["A"], [])
+
+    def test_single_account_outage_isolated_as_unknown(self):
+        adapter, _ = make_multi({
+            "A": [FakeResponse(503, {})] * 3,
+            "B": [FakeResponse(200, {"status": "running"})],
+            "C": [FakeResponse(200, {"status": "paused"})],
+        })
+        self.assertEqual(adapter.get_all_states(), {
+            "machine-a": "unknown",
+            "machine-b": "running",
+            "machine-c": "suspended",
+        })
+
+    def test_wrong_key_isolated_and_not_retried(self):
+        err = urllib.error.HTTPError("u", 401, "unauthorized", {}, io.BytesIO(b"{}"))
+        adapter, calls = make_multi({
+            "A": [err],
+            "B": [FakeResponse(200, {"status": "running"})],
+            "C": [FakeResponse(200, {"status": "running"})],
+        })
+        states = adapter.get_all_states()
+        self.assertEqual(states["machine-a"], "unknown")
+        self.assertEqual(states["machine-b"], "running")
+        self.assertEqual(len(calls["A"]), 1)  # 401 never retried
+
+    def test_rate_limit_isolated_and_bounded(self):
+        adapter, calls = make_multi({
+            "A": [FakeResponse(429, {})] * 5,
+            "B": [FakeResponse(200, {"status": "running"})],
+            "C": [FakeResponse(200, {"status": "running"})],
+        })
+        states = adapter.get_all_states()
+        self.assertEqual(states["machine-a"], "unknown")
+        self.assertEqual(states["machine-c"], "running")
+        self.assertEqual(len(calls["A"]), 3)  # bounded retries, then unknown
+        self.assertEqual(len(calls["B"]), 1)  # other accounts unaffected
+
+    def test_mapping_missing_or_partial_config_fails_closed(self):
+        # Key without machine id.
+        with mock.patch.dict(os.environ, {
+            "INSTABOX_API_BASE": "https://api.invalid",
+            "ACCOUNT_A_API_KEY": "key-a-not-real",
+            "ACCOUNT_B_API_KEY": "key-b-not-real",
+            "ACCOUNT_B_MACHINE_ID": "machine-b",
+        }, clear=True):
+            with self.assertRaises(PlatformUnknownError):
+                MultiAccountAdapter.from_env()
+        # Same machine claimed by two accounts.
+        with mock.patch.dict(os.environ, {
+            "INSTABOX_API_BASE": "https://api.invalid",
+            "ACCOUNT_A_API_KEY": "key-a-not-real",
+            "ACCOUNT_A_MACHINE_ID": "machine-x",
+            "ACCOUNT_B_API_KEY": "key-b-not-real",
+            "ACCOUNT_B_MACHINE_ID": "machine-x",
+        }, clear=True):
+            with self.assertRaises(PlatformUnknownError):
+                MultiAccountAdapter.from_env()
+        # No account vars at all.
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(PlatformUnknownError):
+                MultiAccountAdapter.from_env()
+
+    def test_typo_account_env_var_fails_closed_not_silent_drop(self):
+        # ACCOUNT_C_KEY is a typo for ACCOUNT_C_API_KEY: account C must
+        # not be silently ignored while A/B start up.
+        with mock.patch.dict(os.environ, {
+            "INSTABOX_API_BASE": "https://api.invalid",
+            "ACCOUNT_A_API_KEY": "key-a-not-real",
+            "ACCOUNT_A_MACHINE_ID": "machine-a",
+            "ACCOUNT_B_API_KEY": "key-b-not-real",
+            "ACCOUNT_B_MACHINE_ID": "machine-b",
+            "ACCOUNT_C_KEY": "key-c-not-real",
+            "ACCOUNT_C_MACHINE_ID": "machine-c",
+        }, clear=True):
+            with self.assertRaises(PlatformUnknownError):
+                MultiAccountAdapter.from_env()
+            with self.assertRaises(PlatformUnknownError):
+                adapter_from_env()
+
+    def test_unexpected_opener_exception_isolated_as_unknown(self):
+        adapter, _ = make_multi({
+            "A": [ValueError("custom opener bug")],
+            "B": [FakeResponse(200, {"status": "running"})],
+            "C": [FakeResponse(200, {"status": "running"})],
+        })
+        states = adapter.get_all_states()
+        self.assertEqual(states["machine-a"], "unknown")
+        self.assertEqual(states["machine-b"], "running")
+        self.assertEqual(states["machine-c"], "running")
+
+    def test_per_account_api_base_override(self):
+        seen = {}
+
+        def factory(label):
+            def opener(request, timeout=None):
+                seen[label] = request.full_url
+                return FakeResponse(200, {"status": "running"})
+            return opener
+
+        with mock.patch.dict(os.environ, {
+            "INSTABOX_API_BASE": "https://shared.invalid",
+            "ACCOUNT_A_API_KEY": "key-a-not-real",
+            "ACCOUNT_A_MACHINE_ID": "machine-a",
+            "ACCOUNT_A_API_BASE": "https://a-only.invalid",
+            "ACCOUNT_B_API_KEY": "key-b-not-real",
+            "ACCOUNT_B_MACHINE_ID": "machine-b",
+        }, clear=True):
+            adapter = MultiAccountAdapter.from_env(
+                opener_factory=factory, sleep=lambda _s: None
+            )
+        adapter.get_all_states()
+        self.assertTrue(seen["A"].startswith("https://a-only.invalid/"))
+        self.assertTrue(seen["B"].startswith("https://shared.invalid/"))
+
+    def test_adapter_from_env_prefers_multi_then_legacy(self):
+        with mock.patch.dict(os.environ, {
+            "INSTABOX_API_BASE": "https://api.invalid",
+            "ACCOUNT_A_API_KEY": "key-a-not-real",
+            "ACCOUNT_A_MACHINE_ID": "machine-a",
+            "ACCOUNT_B_API_KEY": "key-b-not-real",
+            "ACCOUNT_B_MACHINE_ID": "machine-b",
+        }, clear=True):
+            self.assertIsInstance(adapter_from_env(), MultiAccountAdapter)
+        with mock.patch.dict(os.environ, {
+            "INSTABOX_API_BASE": "https://api.invalid",
+            "INSTABOX_API_KEY": "key-not-real",
+            "INSTABOX_MACHINE_IDS": "machine-a,machine-b",
+        }, clear=True):
+            legacy = adapter_from_env()
+            self.assertIsInstance(legacy, InstaBoxAdapter)
+            self.assertNotIsInstance(legacy, MultiAccountAdapter)
 
 
 if __name__ == "__main__":
