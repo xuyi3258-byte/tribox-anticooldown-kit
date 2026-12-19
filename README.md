@@ -4,6 +4,8 @@
 
 [English](README.en.md) · 中文（本文）
 
+> **想直接用？** 开箱版仓库：[tribox-anticooldown-ready](https://github.com/xuyi3258-byte/tribox-anticooldown-ready)（填配置+密钥即可跑，默认影子模式）；本仓为框架/原理版，两者同源。
+
 免费云机器多机轮班防撞冷却工具包：让 2~5 台「闲置会暂停、连跑有上限、超限进冷却」的机器轮流值班，**永远不要同时冷却**。
 
 > ## 开箱即用，但不是零配置
