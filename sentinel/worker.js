@@ -212,8 +212,21 @@ async function writeState(env, state) {
   } catch (_) { /* KV is the durable copy */ }
 }
 
-function machineById(id) {
-  return MACHINES.find((m) => m.id === id) || null;
+function machinesFromEnv(env) {
+  // Turnkey: keeper_main --generate-sentinel writes SENTINEL_MACHINES_JSON
+  // derived from config.json; fall back to the placeholder table above.
+  try {
+    const parsed = JSON.parse((env && env.SENTINEL_MACHINES_JSON) || "null");
+    if (Array.isArray(parsed) && parsed.length >= 2 &&
+        parsed.every((m) => m && typeof m.id === "string" && m.id &&
+          (m.role === "service" || m.role === "coordinator") &&
+          typeof m.baseUrl === "string")) return parsed;
+  } catch (_) { /* fall through to defaults */ }
+  return MACHINES;
+}
+
+function machineById(id, env) {
+  return machinesFromEnv(env).find((m) => m.id === id) || null;
 }
 
 // Probe ONLY the duty machine's health endpoint.  Never call this for
@@ -313,7 +326,7 @@ async function scheduledTick(env) {
   const state = await readState(env);
   if (!state || !state.dutyId) return { action: "none", reason: "no_state" };
   state._readVersion = `${state.fence}:${state.seq || 0}:${state.lastHeartbeatAt || 0}`;
-  const duty = machineById(state.dutyId);
+  const duty = machineById(state.dutyId, env);
   if (!duty) return { action: "none", reason: "unknown_duty" };
   // A stale heartbeat means the duty assignment may have rotated:
   // probing the named machine could wake a now-resting machine.
@@ -365,7 +378,7 @@ async function scheduledTick(env) {
   }
 
   // Wake at most one standby: the designated next duty, nothing else.
-  const standby = machineById(state.nextDutyId);
+  const standby = machineById(state.nextDutyId, env);
   // Only a service machine may be woken as cover -- never the
   // coordinator (its clock must stay decoupled from service shifts).
   if (!standby || standby.id === duty.id || standby.role !== "service") {
@@ -453,12 +466,12 @@ export default {
 
     if (url.pathname === "/heartbeat" && request.method === "POST") {
       const body = await request.json().catch(() => null);
-      const dutyMachine = body && machineById(body.dutyId);
+      const dutyMachine = body && machineById(body.dutyId, env);
       if (!dutyMachine || dutyMachine.role !== "service") {
         return text("bad heartbeat", 400);
       }
       if (body.nextDutyId != null) {
-        const next = machineById(body.nextDutyId);
+        const next = machineById(body.nextDutyId, env);
         if (!next || next.role !== "service" || next.id === body.dutyId) {
           return text("bad nextDutyId", 400);
         }

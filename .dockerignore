@@ -1,0 +1,26 @@
+# Keep secrets and runtime state out of the image / build context.
+# The keeper reads config + state from the /data volume and secrets
+# from the environment at run time -- none of it belongs in a layer.
+.git
+.github
+.env
+.env.*
+config.json
+data/
+.keeper-state/
+*.key
+*.pem
+*secret*
+*credential*
+*token*
+*.log
+
+# Not needed inside the keeper image.
+tests/
+sim/
+sentinel/
+docs/
+__pycache__/
+*.pyc
+.venv/
+.DS_Store

@@ -1,11 +1,29 @@
-# Cloudflare Worker sentinel deployment example.
-# Copy to wrangler.toml at the repository root, replace placeholders, then:
+# Cloudflare Worker sentinel deployment example (optional watchdog).
+#
+# Easiest path -- the one-shot script does every step below and
+# deploys probe_only by default:
+#   sh examples/deploy/deploy-sentinel.sh
+#
+# Manual equivalent:
+#   cp examples/deploy/wrangler.toml.example wrangler.toml
 #   wrangler kv namespace create SENTINEL_KV   # paste the id below
 #   wrangler secret put SENTINEL_TOKEN        # never write it here
-#   wrangler deploy
-# Default SENTINEL_MODE=probe_only holds no provider credential and
-# only records needsWake; switch to "wake" only after reading the
-# split-brain section in README.md.
+#   wrangler deploy --var SENTINEL_MODE:probe_only
+#
+# main is relative to the repository root, so wrangler.toml must
+# live at the root (not in examples/deploy/).
+#
+# SENTINEL_MODE=probe_only (the default, and what the script
+# deploys) holds NO provider credential: it only probes the duty
+# machine and records needsWake.  Switch to "wake" only after
+# reading the split-brain section in README.md, implementing
+# wakeMachine(), and binding provider credentials ONLY as Worker
+# secrets (wrangler secret put ...), never as [vars] below.
+#
+# The keeper itself is separate: run it in shadow first
+# (examples/keeper_main.py --once, or the Docker/systemd/cron
+# templates in this directory) and add --execute only after the
+# shadow period.
 name = "tribox-sentinel"
 main = "sentinel/worker.js"
 compatibility_date = "2024-11-01"

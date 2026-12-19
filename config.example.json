@@ -5,7 +5,9 @@
   "keeper": {
     "_comment": "fail_closed must stay true: unknown API state means touch nothing.",
     "api_timeout_seconds": 10,
-    "fail_closed": true
+    "fail_closed": true,
+    "tick_seconds": 60,
+    "suspend_after_minutes": 5
   },
   "machines": [
     {
@@ -38,7 +40,8 @@
   "sentinel": {
     "_comment": "Token is read from the SENTINEL_TOKEN environment variable / secret binding, never from this file. SENTINEL_MODE=probe_only (default: no provider credential, records needsWake) or wake (implement wakeMachine, credential only as a Worker secret).",
     "base_url": "https://sentinel.example.com",
-    "enabled": false
+    "enabled": false,
+    "token_env": "SENTINEL_TOKEN"
   },
   "shift_minutes": 180,
   "run_cap_tiers": [
@@ -52,5 +55,19 @@
     75,
     135
   ],
-  "_cooldown_comment": "cooldown_minutes is the planning scalar; cooldown_tier_minutes optionally lists escalating cooldowns (example platform approx 5-20/60-75/120-135, planning uses the worst tier). Verify against your platform."
+  "_cooldown_comment": "cooldown_minutes is the planning scalar; cooldown_tier_minutes optionally lists escalating cooldowns (example platform approx 5-20/60-75/120-135, planning uses the worst tier). Verify against your platform.",
+  "platform": {
+    "type": "instabox",
+    "_comment": "instabox or generic_http; generic_http paths/auth/state_map here, secrets in .env"
+  },
+  "rotation": {
+    "anchor_epoch": 0,
+    "_comment": "--init sets to now; duty rotates every effective shift from this anchor"
+  },
+  "entry": {
+    "target_file": "",
+    "webhook_url": "",
+    "token_env": "ENTRY_TOKEN",
+    "_comment": "optional entry-layer duty push (file and/or https webhook)"
+  }
 }

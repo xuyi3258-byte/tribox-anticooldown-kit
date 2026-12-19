@@ -164,6 +164,28 @@ def load_config(path: str | Path, *, allow_placeholders: bool = False) -> dict[s
     for key in ("pad_minutes", "guard_minutes"):
         if key in pad and _finite(pad[key], key) < 0:
             raise ValueError(f"pad_skip.{key} must be >= 0")
+    # Turnkey sections (all optional, validated when present).
+    for section in ("platform", "rotation", "sentinel", "entry"):
+        if section in data and not isinstance(data[section], dict):
+            raise ValueError(f"config.{section} must be an object")
+    platform = data.get("platform") or {}
+    if platform.get("type", "instabox") not in ("instabox", "generic_http"):
+        raise ValueError("platform.type must be instabox or generic_http")
+    rotation = data.get("rotation") or {}
+    if "anchor_epoch" in rotation and _finite(
+            rotation["anchor_epoch"], "rotation.anchor_epoch") < 0:
+        raise ValueError("rotation.anchor_epoch must be >= 0")
+    for key in ("tick_seconds", "suspend_after_minutes",
+                "api_timeout_seconds"):
+        if key in keeper and _finite(keeper[key], f"keeper.{key}") <= 0:
+            raise ValueError(f"keeper.{key} must be > 0")
+    sentinel = data.get("sentinel") or {}
+    if "enabled" in sentinel and not isinstance(sentinel["enabled"], bool):
+        raise ValueError("sentinel.enabled must be true/false")
+    if sentinel.get("enabled") and not allow_placeholders:
+        base = str(sentinel.get("base_url") or "")
+        if not base.startswith("https://") or "example." in base:
+            raise ValueError("sentinel.enabled needs a real https base_url")
     out["machine_to_account"] = {
         m["id"]: m["account"] for m in machines if m.get("account")}
     out["sentinel_machines"] = [

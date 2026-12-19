@@ -1,6 +1,21 @@
 # cron example (alternative to systemd): one keeper tick per minute.
-# flock -n prevents overlap when a tick runs long (slow platform API):
-# the overlapping invocation exits immediately instead of racing.
-# Secrets: read from a 600-permission env file inside keeper_tick.py,
-# never inline tokens in crontab.
-* * * * * keeper /usr/bin/flock -n /run/tribox-keeper.lock /usr/bin/python3 /opt/tribox-anticooldown-kit/keeper_tick.py >> /var/log/tribox-keeper.log 2>&1
+# Install as /etc/cron.d/tribox-keeper (note the user column) or
+# adapt for a user crontab by dropping the "keeper" user field.
+# Adjust the paths to where you cloned the kit.
+#
+# SHADOW BY DEFAULT: --once without --execute only logs what the
+# keeper WOULD do.  After the shadow period (README suggests
+# 1-2 weeks with no divergence), open execution by appending
+# --execute to the keeper_main.py arguments below.
+#
+# flock -n prevents overlap when a tick runs long (slow platform
+# API): the overlapping invocation exits immediately instead of
+# racing.  The lock lives in the state dir, which the keeper user
+# owns (mkdir -p /var/lib/tribox-keeper && chown keeper:keeper it).
+#
+# Secrets: sourced from /etc/tribox/keeper.env (mode 600, plain
+# KEY=value lines, shell-safe values) -- never inline tokens in
+# the crontab.  Config: /etc/tribox/config.json (no secrets in it).
+* * * * * keeper /usr/bin/flock -n /var/lib/tribox-keeper/keeper.lock /bin/sh -c 'set -a; . /etc/tribox/keeper.env; set +a; exec /usr/bin/python3 /opt/tribox-anticooldown-kit/examples/keeper_main.py --config /etc/tribox/config.json --state-dir /var/lib/tribox-keeper --once' >> /var/log/tribox-keeper.log 2>&1
+# To EXECUTE for real after shadow acceptance, use instead:
+# * * * * * keeper /usr/bin/flock -n /var/lib/tribox-keeper/keeper.lock /bin/sh -c 'set -a; . /etc/tribox/keeper.env; set +a; exec /usr/bin/python3 /opt/tribox-anticooldown-kit/examples/keeper_main.py --config /etc/tribox/config.json --state-dir /var/lib/tribox-keeper --once --execute' >> /var/log/tribox-keeper.log 2>&1

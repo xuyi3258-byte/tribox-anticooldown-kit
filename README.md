@@ -6,11 +6,43 @@
 
 免费云机器多机轮班防撞冷却工具包：让 2~5 台「闲置会暂停、连跑有上限、超限进冷却」的机器轮流值班，**永远不要同时冷却**。
 
-> ## ⚠️ 先看清：这是通用框架 + 适配器示例，不是开箱即用的保活程序
+> ## 开箱即用，但不是零配置
 >
-> 本仓库提供的是**调度原理、Fail-Closed keeper 骨架、外部哨兵示例和极端模拟**，外加一个 InstaBox 形状的适配器示例（`examples/instabox_adapter.py`）。它**不能**复制下来就自动管理你的机器：部署前你必须①按平台最新 API 文档核对并接好适配器端点/字段，②给 keeper 找一个常驻位置（见下方放置选项表），③先影子模式（只记录决策、不执行）对照验证 1~2 周无分歧，再打开执行。跳过任何一步，都可能亲手制造本包要防的同时冷却事故。
+> 克隆后运行 `--init` 即可生成配置与 `.env` 模板，填好后先 `--check` 只读验证，再以**默认影子模式**运行；确认无误后才加 `--execute` 真正启停机器。调度、Fail-Closed keeper、通用平台配置、Docker/systemd/cron 常驻模板与可选哨兵都已备好，不需要先自己拼装框架。
 >
-> 所有机器 ID、域名、配置均为占位符（`machine-a`、`example.com`）。请勿把真实机器信息、密钥提交进任何仓库。
+> 仍有三件事必须由你提供，任何工具都替不了：①**平台 API 密钥**（以及机器 ID/账号对应关系）；②**keeper 的常驻位置**（家里小主机、另一台常开实例、VPS 或定时任务平台等，见下方放置选项表）；③**入口流量切换方式**（固定入口按 keeper 推送的值班目标转发，或受控的 DNS 切换）。所以它是「填配置就能跑」，不是「什么都不用管」。所有示例机器 ID、域名均为占位符（`machine-a`、`example.com`）；真实密钥只放 `.env`/secret，绝不提交进仓库。
+
+## 5 分钟快速开始（先跑到影子模式）
+
+```bash
+# 1. 克隆
+git clone https://github.com/xuyi3258-byte/tribox-anticooldown-kit.git
+cd tribox-anticooldown-kit
+
+# 2. 生成 config.json + .env 模板
+python3 examples/keeper_main.py --init
+
+# 3. 按模板注释填写：config.json 里的机器 ID/账号映射，
+#    .env 里的平台 API 密钥（密钥只进 .env，不要写进 config.json）
+#    通用平台只需改 config.json 的 platform 段（接口地址/路径/鉴权/状态映射），
+#    不必改调度代码；多账号时每账号一把密钥，见下方「多账号」一节。
+
+# 4. 只读验证：查配置与各机状态，不 resume、不 suspend
+python3 examples/keeper_main.py --check
+
+# 5. 默认影子运行：只记录「本会做什么」，不执行
+python3 examples/keeper_main.py          # 主循环
+python3 examples/keeper_main.py --once   # 或只跑一轮看决策
+
+# 6. 影子对照确认无分歧后，才打开执行（建议影子 1~2 周，见验收表）
+python3 examples/keeper_main.py --execute
+```
+
+常驻运行三选一，模板都在 `examples/deploy/`：**Docker**（适合已有容器环境）、**systemd**（`keeper.service` + `keeper.timer`）、**cron**（`keeper.cron.example`，带 `flock` 防重入）。先用影子模式常驻对照，验收通过后再在同一常驻方式里加上 `--execute`，不要一上来就执行。
+
+外部哨兵是**可选**的最后兜底：`examples/deploy/` 下有一键部署脚本，默认 `probe_only`（不持有平台密钥、只探值班机、只记录 `needsWake`）。不装哨兵也能跑 keeper；要装也先保持 `probe_only`，读完下方脑裂窗口一节再考虑 `wake`。
+
+> 「5 分钟」指的是跑到影子模式，不是 5 分钟就打开执行。安全铁律不变：**休息机禁探活、状态未知 Fail-Closed、先影子对照再执行**。跳过影子期直接 `--execute`，仍可能亲手制造本包要防的同时冷却事故。
 
 ## 问题背景
 
@@ -178,32 +210,19 @@ Fail-Closed 保证了故障期不乱碰，但故障恢复那一刻（可能一�
 3. **只动一台**：对账后第一步只确保「有一台健康值班机 + 入口指向它」，其余机器保持现状等它们自然暂停/冷却结束；确认值班稳定一个完整预热窗后，再恢复正常轮班节奏。
 4. **对账不通过就继续 Fail-Closed**：状态查不全、字段看不懂、两台同时 running 且分不清谁是值班——保持不动并告警，人工介入。冷恢复的目标是「恢复到已知状态」，不是「尽快恢复原时间表」。
 
-## 快速开始
+## 进阶验证与平台对接细节
 
-
-生产入口胶水示例在 `examples/keeper_main.py`（加载 config → 适配器 → arbiter/keeper → 一次 tick；默认影子模式，`--execute` 才执行），部署顺序见 `docs/deployment.md`。
+入口就是首屏的 `examples/keeper_main.py`：`--init` 生成 `config.json` + `.env` 模板，`--check` 只读验证，无参数主循环与 `--once` 都是默认影子模式，`--execute` 才真正执行。完整部署顺序见 `docs/deployment.md`。想先自查原理与本机环境，可跑测试与模拟：
 
 ```bash
-# 1. 跑测试与模拟, 先确认原理在你的机器上成立
 python3 -m unittest discover -s tests -v
 node --test tests/sentinel.test.mjs   # 哨兵测试 (需 Node, 无网络)
 python3 sim/sim_n.py            # 约 12 秒, 结果写入 sim/RESULTS.md
-
-# 2. 复制配置, 把占位符换成你自己的机器 (密钥不要写进配置文件!)
-cp config.example.json config.json
-
-# 3. 对接平台 API: InstaBox 形状的平台可从 examples/instabox_adapter.py
-#    改起 (端点/字段是泛化示例, 必须按平台最新文档逐项核对);
-#    其他平台实现 src/keeper.py 里 PlatformClient 接口。
-#    凭据/机器 ID/API 地址只从环境变量读; API 失败必须抛错/返回未知, 不许猜状态
-
-# 4. 先影子运行 1~2 周: keeper.plan() 只记录「本会做什么」, 不执行
-#    与真实状态对照无分歧后, 再打开 execute()
-#    注意: 影子运行是与现有值班方式并行对照, 不是让机器无人值班;
-#    冷启动时值班机处于 suspended, keeper 会 resume 值班机本身
-#    (duty_suspended_cold_start), 错过预热窗也会迟到补唤醒下一班,
-#    交班后 5 分钟主动 suspend 旧值班机重置其运行钟
 ```
+
+平台对接的默认路径是改配置，不是写代码：通用平台在 `config.json` 的 `platform` 段填接口地址/路径/鉴权/状态映射，密钥只从 `.env`/环境变量读；API 失败必须抛错/返回未知，不许猜状态。只有当平台形状超出 `platform` 段能表达的范围时，才需要按 `src/keeper.py` 的 `PlatformClient` 接口写适配器（InstaBox 形状可参考 `examples/instabox_adapter.py`）。无论哪条路径，都要按平台最新 API 文档逐项核对端点/字段，并走完下方「真实 API 验证」。
+
+影子运行的语义不变：只记录「本会做什么」、不执行，与真实状态对照 1~2 周无分歧后再打开 `--execute`。注意影子运行是与现有值班方式并行对照，不是让机器无人值班；执行模式下冷启动时值班机处于 suspended，keeper 会 resume 值班机本身（`duty_suspended_cold_start`），错过预热窗也会迟到补唤醒下一班，交班后 5 分钟主动 suspend 旧值班机重置其运行钟。
 
 ### 三个账号三台机器：多账号适配器（常见情况）
 
@@ -243,7 +262,7 @@ python3 examples/instabox_adapter.py  # 只读冒烟: 打印每台状态, 不唤
 
 协调机部署窗口：协调机永远不当值班机，所以「等它值班时补 pending」的规则对它不成立，pending 会永远卡住。协调机的部署/重活改走 `coordinator_deploy_window()`：只在班次中间的安全窗执行（离上次交班和下次交班都至少 `guard_minutes`，示例 45 分钟；有效班长被 PAD 压到 105 分钟时窗口只剩第 45–60 分钟），状态未知/冷却/down 或 API 不明时一律等（Fail-Closed）；协调机处于 suspended 时，窗口内 resume 它就是计划内的刷新窗，不算探活。若有效班长 ≤ 2×guard，窗口不存在——要么调小 guard，要么等上限升档后拉长班次，不要硬闯交班点。
 
-哨兵（`sentinel/worker.js`）是可选的最后兜底，用 `SENTINEL_MODE` 显式二选一：**A 唤醒版（`SENTINEL_MODE=wake`）**——自己实现 `wakeMachine()` 对接平台 API（示例端点同样未经真实 API 验证，按上文只读验证流程走），平台凭据只放 Worker secret；三账号结构下要按账号各绑一把（`PROVIDER_CREDENTIAL_A/B/C`，与机器表里的 `account` 标签对应），某账号没绑凭据时绝不拿其他账号的 key 顶替——一把 key 唤醒不了别人账号的机器，硬试只会 401。接受「Worker 被攻破 = 全部机器被接管」的风险，凭据尽量收窄权限；三账号场景更推荐 B 版，别把三把平台 key 放在第三方 Worker 里；**B 无密钥仅探活版（`SENTINEL_MODE=probe_only`，推荐默认）**——不设置平台凭据，哨兵只观察值班机、记录状态，值班机持续联系不上时在状态里置 `needsWake`（`/status` 可查），唤醒交给外部 keeper/告警通道；即使误绑了凭据，`probe_only` 也拒绝使用。`SENTINEL_MODE` 不设时默认 `probe_only`（最小权限：只绑凭据不会悄悄激活唤醒，必须显式设 `wake`），写了别的值一律 Fail-Closed 不唤醒；唤醒失败有 10 分钟重试冷却，不会拿 cron 锤平台 API。部署到 Cloudflare Workers，绑定 KV 命名空间 `SENTINEL_KV`，用 secret 绑定设置 `SENTINEL_TOKEN`，把机器表换成你的占位配置。它的规矩：KV 与 Cache 两份状态取较新的一份；**所有角色**（含协调机）都受保护、只探值班机；平台状态说 down 时先查 health 再决定是否唤醒（状态可能滞后）；冷启动容忍 + 连续失败阈值后最多唤醒一台；fence 超上限拒绝；公开端点限流，token 只走 `X-Sentinel-Token` 请求头，URL 里带 token 直接拒绝（URL 会进日志）。
+哨兵（`sentinel/worker.js`）是可选的最后兜底，`examples/deploy/` 下的一键部署脚本默认以 `probe_only` 部署；用 `SENTINEL_MODE` 显式二选一：**A 唤醒版（`SENTINEL_MODE=wake`）**——自己实现 `wakeMachine()` 对接平台 API（示例端点同样未经真实 API 验证，按上文只读验证流程走），平台凭据只放 Worker secret；三账号结构下要按账号各绑一把（`PROVIDER_CREDENTIAL_A/B/C`，与机器表里的 `account` 标签对应），某账号没绑凭据时绝不拿其他账号的 key 顶替——一把 key 唤醒不了别人账号的机器，硬试只会 401。接受「Worker 被攻破 = 全部机器被接管」的风险，凭据尽量收窄权限；三账号场景更推荐 B 版，别把三把平台 key 放在第三方 Worker 里；**B 无密钥仅探活版（`SENTINEL_MODE=probe_only`，推荐默认）**——不设置平台凭据，哨兵只观察值班机、记录状态，值班机持续联系不上时在状态里置 `needsWake`（`/status` 可查），唤醒交给外部 keeper/告警通道；即使误绑了凭据，`probe_only` 也拒绝使用。`SENTINEL_MODE` 不设时默认 `probe_only`（最小权限：只绑凭据不会悄悄激活唤醒，必须显式设 `wake`），写了别的值一律 Fail-Closed 不唤醒；唤醒失败有 10 分钟重试冷却，不会拿 cron 锤平台 API。部署到 Cloudflare Workers，绑定 KV 命名空间 `SENTINEL_KV`，用 secret 绑定设置 `SENTINEL_TOKEN`，把机器表换成你的占位配置。它的规矩：KV 与 Cache 两份状态取较新的一份；**所有角色**（含协调机）都受保护、只探值班机；平台状态说 down 时先查 health 再决定是否唤醒（状态可能滞后）；冷启动容忍 + 连续失败阈值后最多唤醒一台；fence 超上限拒绝；公开端点限流，token 只走 `X-Sentinel-Token` 请求头，URL 里带 token 直接拒绝（URL 会进日志）。
 
 ### 哨兵定位与跨文件契约（别把两个示例当同一平台）
 
@@ -288,7 +307,7 @@ KV 无 CAS 的根本解是单写者强一致存储（如 Durable Objects）；�
 1. **你的平台得有 API**：能查机器状态、能 resume / suspend。没有 API、只能靠访问 URL 唤醒的平台，本包的 Fail-Closed 和禁探活都无从落地。
 2. **你得有地方跑 keeper**：keeper 是唯一执行者，要跑在一个相对常驻的位置（家里的小主机、另一台常开的免费实例、定时任务平台都行）。keeper 长期 down 就没人交班，哨兵只能兜底唤醒一台，替代不了调度。模拟里 keeper 挂 24 小时、无哨兵时可用性掉到约 96.9%。
 3. **入口必须收敛**：对外只暴露值班入口，休息机的直达链接不要公开、不要放进任何监控/探活列表。直链一旦被爬虫持续打，休息机永远睡不着，任何调度都救不了（模拟残余场景；与 API 长时间故障叠加时会出现全冷却）。
-4. **它不包含你的应用**：没有网站代码、没有数据同步、没有部署流水线。`PlatformClient` 是接口占位，你要自己对接平台 API；应用本身的双写合并、数据库同步等问题不在本包范围。
+4. **它不包含你的应用**：没有网站代码、没有数据同步、没有部署流水线。平台对接默认改 `config.json` 的 `platform` 段即可，超出配置表达范围才需写适配器；应用本身的双写合并、数据库同步等问题不在本包范围。入口流量怎么切换到值班机也必须由你定（见入口层一节），本包只推送值班目标。
 5. **可用性预期放现实**：免费档规则不是承诺，平台随时能改暂停/上限/冷却规则。模拟里 3 台极端场景可用性约 99.9%，剩余不可用主要来自 API 故障期 Fail-Closed 不敢交班——这是有意取舍，不是 bug。需要 99.9% 以上就别用免费机器扛。
 6. **先影子运行**：`keeper.plan()` 先只记录不执行，与真实状态对照 1~2 周无分歧再打开执行。直接上真实机器是最快的翻车方式。
 
@@ -317,7 +336,17 @@ keeper 是唯一能 resume/suspend 的执行者，它自己必须相对常驻，
 | **3 台（推荐）** | 值班 + 预热 + 协调/休息 | 有一台专门跑刷新、备份、协调，且始终有一台真正在休息重置运行钟。模拟里极端与残余场景均无全冷却。 |
 | **4 台以上（扩展）** | 服务池轮班 | 1 值班 + 1 预热 + 其余全休息（`generate_pool_rotation`）。每台休息更久、冷却风险更低，但可用性收益递减，配置、补丁、密钥分发的运维面变大。模拟中 4/5 台与 3 台的差异属于故障相位噪声量级，不要为这点数字加机器；为「一台长期 down 还有冗余」加，才是真理由。 |
 
-## 模拟结果（节选，全文见 sim/RESULTS.md）
+## 模拟结果（节选，全文见 sim/RESULTS.md 与 sim/EXTREME_RESULTS.md）
+
+开箱版另跑了极端全套（`python3 sim/extreme.py`）：90 天长跑 N=2/3/4/5
+双/全冷却均为 0（可用性 99.880%–99.976%）；keeper 宕机 24 小时可用性
+掉到约 96.7%（没人交班的物理代价，哨兵只能兜底）；开箱入口端到端
+故障注入 14 天可用性 99.276%、单 tick 永不双唤醒。详见
+`sim/EXTREME_RESULTS.md`，数字是模型结果不是 SLA。
+
+> 本仓库为框架+开箱一体版；开箱即用版同步发布在
+> [tribox-ready-to-run](https://github.com/xuyi3258-byte/tribox-ready-to-run)，
+> 两仓内容一致，任选其一。
 
 
 > **数字性质先说清**：下表是作者在自设故障模型下跑出的**模拟结果**（固定随机种子、可复现），不是任何平台的真实运行数据，更不是可用性承诺 / SLA。你的平台规则、故障率、流量形态不同，结果就会不同；引用这些数字时请连同故障模型一起引用，不要只摘可用性百分比。
@@ -347,11 +376,12 @@ keeper 是唯一能 resume/suspend 的执行者，它自己必须相对常驻，
 ## 配置说明
 
 
-见 `config.example.json`，用 `scheduler.load_config(path)` 加载校验（单一配置源：机器/账号/角色/时序参数只在这里声明，适配器 machine→account 映射与哨兵 MACHINES 表都从它派生，不要三处手同步；密钥仍只走 env）。字段含义：
+`--init` 生成的 `config.json`（模板参考 `config.example.json`），用 `scheduler.load_config(path)` 加载校验（单一配置源：机器/账号/角色/时序参数只在这里声明，适配器 machine→account 映射与哨兵 MACHINES 表都从它派生，不要三处手同步；密钥仍只走 `.env`/env）。字段含义：
 
 | 字段 | 含义 |
 |---|---|
 | `machines[]` | `id`（占位 `machine-a/b/c`）、`account`（所属账号的 `ACCOUNT_<LABEL>` env 前缀，如 `A`）、`role`（`service` / `coordinator`）、`base_url`（占位 `example.com`） |
+| `platform` | 通用平台对接段：接口地址/路径/鉴权/状态映射在这里改，不必改调度代码；密钥本身不写这里，只在 `.env` 里按账号填 |
 | `shift_minutes` | 名义班长（示例 180） |
 | `idle_pause_minutes` | 平台闲置暂停阈值（示例 30） |
 | `run_cap_minutes` | 当前连续运行上限（示例 120，升档后改大） |
@@ -401,7 +431,7 @@ keeper 是唯一能 resume/suspend 的执行者，它自己必须相对常驻，
 ## 与 tribox 目标架构的关系
 
 
-tribox 是这套原理的目标架构形态：三机分工（值班 / 协调 / 休息）+ 控制面收敛到单一宿主 + 影子对照验证后再迁移。本包是它的**通用化抽取**：把与具体平台、具体业务无关的调度核心、Fail-Closed keeper 骨架、外部哨兵和极端模拟单独拿出来，机器数从 2 台到服务池都适用。落地顺序建议与 tribox 的门槛一致：先定控制面宿主与密钥存放，再复用已实测的平台客户端（不要留占位符），然后只读影子对照 1~2 周，分歧归零后按「调度 → 部署队列 → 数据同步 → 通知」逐项迁移并保留回滚。**不要推倒重来、不要跳过影子对照直接切换。**
+tribox 是这套原理的目标架构形态：三机分工（值班 / 协调 / 休息）+ 控制面收敛到单一宿主 + 影子对照验证后再迁移。本包是它的**通用化抽取**：把与具体平台、具体业务无关的调度核心、Fail-Closed keeper、外部哨兵和极端模拟单独拿出来，机器数从 2 台到服务池都适用。落地顺序建议与 tribox 的门槛一致：先定控制面宿主与密钥存放，再把 `platform` 段按平台文档核实并 `--check` 只读验证（不要留占位符），然后影子对照 1~2 周，分歧归零后按「调度 → 部署队列 → 数据同步 → 通知」逐项迁移并保留回滚。**不要推倒重来、不要跳过影子对照直接切换。**
 
 ## 目录
 
@@ -409,14 +439,15 @@ tribox 是这套原理的目标架构形态：三机分工（值班 / 协调 / �
 ```
 config.example.json   配置占位示例
 src/scheduler.py      调度核心: 轮班/相位/eff duty/may_touch/fencing/pending 队列
-src/keeper.py         Fail-Closed keeper 骨架 + heartbeat 防假活
+src/keeper.py         Fail-Closed keeper + heartbeat 防假活
 examples/instabox_adapter.py  InstaBox 形状适配器示例 (env 配置, 部署前按平台文档核对)
 sentinel/worker.js    外部哨兵通用版 (Cloudflare Workers 风格, 唤醒版/仅探活版二选一)
 sim/sim_n.py          N=2/3/4/5 极端模拟 (种子固定可复现)
 sim/RESULTS.md        模拟结果表与解读
 tests/                单元测试 (python -m unittest discover -s tests)
 docs/deployment.md    部署清单: keeper 放置/入口层/影子验收/冷恢复
-examples/deploy/      systemd unit / cron flock / wrangler.toml 模板
+examples/keeper_main.py  开箱入口: --init / --check / 影子主循环·--once / --execute
+examples/deploy/      Docker / systemd / cron 常驻模板 + 哨兵一键部署脚本 (默认 probe_only)
 CHANGELOG.md / SECURITY.md / README.en.md  变更记录 / 安全说明 / 英文版
 ```
 

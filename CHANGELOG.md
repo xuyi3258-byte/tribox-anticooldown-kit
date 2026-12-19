@@ -5,6 +5,17 @@
 
 ## Unreleased
 
+- 开箱即用版：入口 `examples/keeper_main.py` 提供 `--init`
+  （生成 `config.json` + `.env` 模板）、`--check` 只读验证、
+  默认影子运行（主循环/`--once`）、确认后 `--execute`；
+  通用平台改 `config.json` 的 `platform` 段即可，不必改调度
+  代码。常驻提供 Docker/systemd/cron 三种模板，哨兵提供
+  一键部署脚本且默认 `probe_only`。README/README.en 首屏
+  改为 5 分钟快速开始（跑到影子模式），`docs/deployment.md`
+  改为新流程清单；明示仍须用户提供平台 API 密钥、keeper
+  常驻位置与入口流量切换方式，不夸大为零配置，安全铁律
+  （休息机禁探活、Fail-Closed）与影子运行 1~2 周建议不变。
+
 - 代码级审查（6 高危+7 中危+低危）+ 自发深度审计一次性修复：
   `Keeper.plan` 同 tick 双唤醒防护（cover/prewarm 与冷启动互斥、
   duty==next 配置保护）、keeper 跨进程 flock 内重载磁盘状态、

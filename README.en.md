@@ -8,11 +8,40 @@ Anti-cooldown rotation kit for free-tier hosts: rotate 2–5 machines that
 "idle-pause, have a continuous-run cap, and enter forced cooldown past the
 cap" so they **never cool down at the same time**.
 
-> ⚠️ This is a general framework + adapter example, **not** a turnkey
-> keep-alive program. Before deploying you must (1) wire the adapter to
-> your platform's current API docs, (2) give the keeper a resident home,
-> and (3) run shadow mode (log decisions, don't execute) for 1–2 weeks
-> with zero divergence. All machine IDs/domains here are placeholders.
+> **Turnkey, but not zero-config.** `--init` generates the config and
+> `.env` template; fill them in, verify read-only with `--check`, run in
+> the default shadow mode, and only add `--execute` after shadow
+> comparison passes. You still must provide three things: (1) your
+> platform API keys (plus machine IDs / account mapping), (2) a resident
+> home for the keeper, and (3) how ingress traffic switches to the duty
+> machine. All machine IDs/domains here are placeholders; real keys go
+> only in `.env`/secrets, never in the repo.
+
+## 5-minute quick start (to shadow mode)
+
+```bash
+git clone https://github.com/xuyi3258-byte/tribox-anticooldown-kit.git
+cd tribox-anticooldown-kit
+python3 examples/keeper_main.py --init    # generates config.json + .env template
+# Fill in machine IDs / account mapping in config.json and API keys in .env.
+# Generic platforms: edit the `platform` section of config.json
+# (API base/paths/auth/state mapping) — no scheduler code changes.
+python3 examples/keeper_main.py --check   # read-only: config + machine states
+python3 examples/keeper_main.py           # default shadow loop (log only)
+python3 examples/keeper_main.py --once    # …or a single shadow tick
+python3 examples/keeper_main.py --execute # only after shadow passes (1–2 weeks advised)
+```
+
+Run it resident via the Docker, systemd (`keeper.service`/`keeper.timer`),
+or cron (`keeper.cron.example`, `flock`-guarded) templates in
+`examples/deploy/` — shadow first, then add `--execute` in the same setup.
+The external sentinel is optional: its one-click deploy script in
+`examples/deploy/` defaults to `probe_only` (no platform credentials,
+probes only the duty machine, records `needsWake`).
+
+"5 minutes" gets you to shadow mode, not to execution. The iron rules
+stand: never probe resting machines, Fail-Closed on unknown state, and
+shadow-compare before executing.
 
 ## Root cause: fake sleep aligns run clocks
 
@@ -52,18 +81,17 @@ both hit the cap together. Two iron rules follow:
   against platform state, rebuild phases from reality, bump the fence,
   then resume rotation. Never replay the pre-outage timetable blindly.
 
-## Quick start
+## Self-checks and deployment
 
 ```bash
 python3 -m unittest discover -s tests -v
 node --test tests/sentinel.test.mjs
 python3 sim/sim_n.py        # fixed-seed extreme simulation, N=2..5
-cp config.example.json config.json   # placeholders only; secrets via env
 ```
 
-Then: verify the adapter read-only against the real API, shadow-run
-1–2 weeks against the quantified acceptance table in the Chinese
-README, and only then enable `execute()`. Deployment checklist:
+Verify read-only (`--check`) against the real API, shadow-run 1–2 weeks
+against the quantified acceptance table in the Chinese README, and only
+then enable `--execute`. Deployment checklist:
 [docs/deployment.md](docs/deployment.md) (Chinese). Security model:
 [SECURITY.md](SECURITY.md). Changes: [CHANGELOG.md](CHANGELOG.md).
 

@@ -1,21 +1,42 @@
-# systemd unit example: run one keeper tick per timer firing.
-# Copy to /etc/systemd/system/keeper.service and adjust paths/user.
+# systemd unit example: run ONE keeper tick per timer firing.
+# Copy to /etc/systemd/system/keeper.service, adjust paths/user,
+# pair with keeper.timer, then:
+#   systemctl daemon-reload && systemctl enable --now keeper.timer
+#
+# SHADOW BY DEFAULT: --once without --execute only logs what the
+# keeper WOULD do.  After the shadow period (README suggests
+# 1-2 weeks with no divergence), open execution by appending
+# --execute to ExecStart below.  Do not start with --execute.
+#
 # Secrets come from the EnvironmentFile (mode 600, owned by the
 # service user) -- never put tokens in this unit file.
+# Config: /etc/tribox/config.json (copy config.example.json, fill
+# in; no secrets in it).  State: /var/lib/tribox-keeper (created
+# by StateDirectory= below).
 [Unit]
-Description=tribox anti-cooldown keeper (one tick)
+Description=tribox anti-cooldown keeper (one tick, shadow by default)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 User=keeper
+Group=keeper
 WorkingDirectory=/opt/tribox-anticooldown-kit
 EnvironmentFile=/etc/tribox/keeper.env
-# flock -n: if a previous tick is still running (slow platform API),
-# skip this one instead of overlapping two keepers.
-ExecStart=/usr/bin/flock -n /run/tribox-keeper.lock /usr/bin/python3 /opt/tribox-anticooldown-kit/keeper_tick.py
+StateDirectory=tribox-keeper
+RuntimeDirectory=tribox-keeper
+# flock -n: if a previous tick is still running (slow platform
+# API), skip this one instead of overlapping two keepers.
+ExecStart=/usr/bin/flock -n /run/tribox-keeper/keeper.lock /usr/bin/python3 /opt/tribox-anticooldown-kit/examples/keeper_main.py --config /etc/tribox/config.json --state-dir /var/lib/tribox-keeper --once
+# To EXECUTE for real after shadow acceptance, use instead:
+# ExecStart=/usr/bin/flock -n /run/tribox-keeper/keeper.lock /usr/bin/python3 /opt/tribox-anticooldown-kit/examples/keeper_main.py --config /etc/tribox/config.json --state-dir /var/lib/tribox-keeper --once --execute
 TimeoutStartSec=120
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/tribox-keeper
 
 [Install]
 WantedBy=multi-user.target

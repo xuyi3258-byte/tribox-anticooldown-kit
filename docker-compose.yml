@@ -1,0 +1,44 @@
+# tribox keeper via Docker Compose: shadow mode by default.
+#
+#   mkdir -p data/state
+#   cp config.example.json data/config.json   # then fill it in
+#   touch .env                                # then put API keys in it
+#   sudo chown -R 10001:10001 data            # container uid must write state
+#   docker compose up -d
+#   docker compose logs -f keeper             # watch shadow decisions
+#
+# SHADOW FIRST: the image CMD runs the keeper main loop without
+# --execute, so it only logs what it WOULD do.  After the shadow
+#对照 period (README suggests 1-2 weeks), open execution by
+# uncommenting the `command:` block below -- same arguments plus
+# --execute -- and `docker compose up -d` again.
+#
+# Secrets live in .env only (never in this file, never in the
+# image).  config.json + keeper state live in ./data.
+services:
+  keeper:
+    build: .
+    image: tribox-keeper
+    container_name: tribox-keeper
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
+    # Uncomment ONLY after shadow acceptance, to actually execute:
+    # command:
+    #   - python
+    #   - examples/keeper_main.py
+    #   - --config
+    #   - /data/config.json
+    #   - --state-dir
+    #   - /data/state
+    #   - --execute
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
