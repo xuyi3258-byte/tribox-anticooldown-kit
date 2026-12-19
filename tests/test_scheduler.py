@@ -1,0 +1,272 @@
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from scheduler import (  # noqa: E402
+    FencingArbiter,
+    PendingQueue,
+    RefreshEpoch,
+    eff_duty_minutes,
+    generate_pool_rotation,
+    generate_rotation,
+    may_touch,
+    phase_offsets,
+    refresh_plan,
+    safe_window_minutes,
+    should_pad_handover,
+)
+from keeper import Heartbeat, Keeper, heartbeat_is_fresh  # noqa: E402
+
+
+class RotationTests(unittest.TestCase):
+    def test_phase_offset_is_shift_over_n(self):
+        self.assertEqual(
+            phase_offsets(["a", "b", "c"], 180), {"a": 0.0, "b": 60.0, "c": 120.0}
+        )
+        self.assertEqual(phase_offsets(["a", "b"], 180), {"a": 0.0, "b": 90.0})
+
+    def test_rotation_round_robin_and_resting(self):
+        table = generate_rotation(["a", "b", "c"], 180, rounds=2)
+        self.assertEqual([e["duty"] for e in table], ["a", "b", "c", "a", "b", "c"])
+        self.assertEqual(table[0]["standby"], "b")
+        self.assertEqual(table[0]["resting"], ["c"])
+        self.assertEqual(table[1]["start_minutes"], 180)
+
+    def test_rotation_requires_two(self):
+        with self.assertRaises(ValueError):
+            generate_rotation(["only"], 180)
+
+    def test_pool_rotation_four_plus(self):
+        table = generate_pool_rotation(["a", "b", "c", "d"], 180)
+        self.assertEqual(table[0]["duty"], "a")
+        self.assertEqual(table[0]["standby"], ["b"])
+        self.assertEqual(sorted(table[0]["resting"]), ["c", "d"])
+        with self.assertRaises(ValueError):
+            generate_pool_rotation(["a", "b", "c"], 180)
+
+
+class EffDutyTests(unittest.TestCase):
+    def test_eff_duty_capped_by_pad(self):
+        self.assertEqual(eff_duty_minutes(180, 120, pad_minutes=15), 105)
+        self.assertEqual(eff_duty_minutes(180, 480, pad_minutes=15), 180)
+        self.assertEqual(eff_duty_minutes(180, 240, pad_minutes=15), 180)
+
+    def test_safe_window_two_machine_tight(self):
+        self.assertEqual(safe_window_minutes(180, pad_minutes=45), 90)
+
+    def test_pad_handover(self):
+        self.assertTrue(should_pad_handover(105, 120, pad_minutes=15))
+        self.assertFalse(should_pad_handover(104, 120, pad_minutes=15))
+
+
+class MayTouchTests(unittest.TestCase):
+    def test_duty_inside_eff_window(self):
+        self.assertTrue(
+            may_touch("running", api_ok=True, is_duty=True,
+                      minutes_into_shift=10, eff_duty=105)
+        )
+        self.assertFalse(
+            may_touch("running", api_ok=True, is_duty=True,
+                      minutes_into_shift=106, eff_duty=105)
+        )
+
+    def test_fail_closed_on_unknown_api(self):
+        self.assertFalse(
+            may_touch("running", api_ok=False, is_duty=True,
+                      minutes_into_shift=10, eff_duty=105)
+        )
+
+    def test_never_touch_non_running(self):
+        for state in ("suspended", "cooldown", "down", None, "unknown"):
+            self.assertFalse(
+                may_touch(state, api_ok=True, is_duty=True,
+                          minutes_into_shift=10, eff_duty=105)
+            )
+
+    def test_resting_only_in_prewarm_window(self):
+        self.assertFalse(
+            may_touch("running", api_ok=True, is_duty=False,
+                      minutes_until_own_shift=60, prewarm_minutes=5)
+        )
+        self.assertTrue(
+            may_touch("running", api_ok=True, is_duty=False,
+                      minutes_until_own_shift=3, prewarm_minutes=5)
+        )
+        self.assertFalse(
+            may_touch("running", api_ok=True, is_duty=False,
+                      minutes_until_own_shift=None, prewarm_minutes=5)
+        )
+
+
+class FencingTests(unittest.TestCase):
+    def test_monotonic_and_holder(self):
+        arb = FencingArbiter()
+        t1 = arb.issue("machine-a")
+        self.assertTrue(arb.accept("machine-a", t1))
+        t2 = arb.issue("machine-b")
+        self.assertGreater(t2, t1)
+        self.assertFalse(arb.accept("machine-a", t1))  # stale holder/token
+        self.assertTrue(arb.accept("machine-b", t2))
+
+    def test_observe_rejects_stale_and_over_max(self):
+        arb = FencingArbiter(max_fence=100)
+        arb.issue("machine-a")
+        self.assertFalse(arb.observe("machine-b", 1))  # not newer
+        self.assertFalse(arb.observe("machine-b", 10_000))  # over fence cap
+        self.assertTrue(arb.observe("machine-b", 50))
+        self.assertFalse(arb.accept("machine-a", 1))
+        self.assertTrue(arb.accept("machine-b", 50))
+
+
+class PendingQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "pending.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_supersede_only_same_target(self):
+        q = PendingQueue(self.path)
+        q.enqueue("machine-a", {"v": 1})
+        q.enqueue("machine-b", {"v": 1})
+        q.enqueue("machine-a", {"v": 2})
+        pending = q.pending()
+        self.assertEqual(len(pending), 2)
+        by_target = {p["target"]: p["payload"]["v"] for p in pending}
+        self.assertEqual(by_target, {"machine-a": 2, "machine-b": 1})
+
+    def test_pending_never_truncated(self):
+        q = PendingQueue(self.path)
+        for i in range(200):
+            q.enqueue(f"machine-{i}", {"v": i})
+        self.assertEqual(len(q.pending()), 200)
+        reloaded = PendingQueue(self.path)
+        self.assertEqual(len(reloaded.pending()), 200)
+
+    def test_atomic_write_no_tmp_leftovers(self):
+        q = PendingQueue(self.path)
+        q.enqueue("machine-a", {"v": 1})
+        leftovers = [p.name for p in Path(self.tmp.name).iterdir() if p.name != "pending.json"]
+        self.assertEqual(leftovers, [])
+        self.assertEqual(json.loads(self.path.read_text())[0]["target"], "machine-a")
+
+    def test_corrupt_file_isolated_not_crash(self):
+        self.path.write_text("{not json", encoding="utf-8")
+        q = PendingQueue(self.path)
+        self.assertEqual(q.pending(), [])
+        self.assertIsNotNone(q.isolated_corrupt_path)
+        self.assertTrue(q.isolated_corrupt_path.exists())
+        q.enqueue("machine-a", {"v": 1})  # queue usable after isolation
+        self.assertEqual(len(q.pending()), 1)
+
+    def test_mark_done(self):
+        q = PendingQueue(self.path)
+        item = q.enqueue("machine-a", {"v": 1})
+        self.assertTrue(q.mark_done(item["id"]))
+        self.assertEqual(q.pending(), [])
+        # A done item is not superseded away by a later enqueue.
+        q.enqueue("machine-a", {"v": 2})
+        self.assertEqual(len(q), 2)
+
+
+class RefreshTests(unittest.TestCase):
+    def test_two_machine_delegates_to_duty(self):
+        plan = refresh_plan(2)
+        self.assertEqual(plan["mode"], "duty_local")
+        self.assertTrue(plan["epoch_guard"])
+        self.assertEqual(refresh_plan(3)["mode"], "coordinator")
+
+    def test_epoch_prevents_double_run(self):
+        epoch = RefreshEpoch()
+        e1 = epoch.begin_shift("machine-a")
+        self.assertTrue(epoch.mark_ran("machine-a", e1, "hourly"))
+        self.assertFalse(epoch.mark_ran("machine-a", e1, "hourly"))
+        e2 = epoch.begin_shift("machine-b")
+        # Late timer on the old duty with the old epoch is rejected.
+        self.assertFalse(epoch.should_run("machine-a", e1, "hourly"))
+        self.assertTrue(epoch.should_run("machine-b", e2, "hourly"))
+
+
+class FakeClient:
+    def __init__(self):
+        self.calls = []
+
+    def get_state(self, machine_id):
+        self.calls.append(("get_state", machine_id))
+        return "running"
+
+    def resume(self, machine_id):
+        self.calls.append(("resume", machine_id))
+
+    def suspend(self, machine_id):
+        self.calls.append(("suspend", machine_id))
+
+    def start(self, machine_id):
+        self.calls.append(("start", machine_id))
+
+
+class KeeperTests(unittest.TestCase):
+    def test_fail_closed_no_actions_when_api_unknown(self):
+        client = FakeClient()
+        keeper = Keeper(client)
+        decisions = keeper.plan(
+            api_ok=False,
+            states={"machine-a": None, "machine-b": None},
+            duty_id="machine-a",
+            next_duty_id="machine-b",
+            minutes_into_shift=10,
+            eff_duty=105,
+            minutes_until_handover=3,
+        )
+        self.assertEqual([(d.action, d.machine_id) for d in decisions], [("none", None)])
+        self.assertEqual(keeper.execute(decisions, api_ok=False), [])
+        self.assertEqual(client.calls, [])
+
+    def test_prewarm_resume_only_when_known_suspended(self):
+        keeper = Keeper(FakeClient())
+        decisions = keeper.plan(
+            api_ok=True,
+            states={"machine-a": "running", "machine-b": "suspended"},
+            duty_id="machine-a",
+            next_duty_id="machine-b",
+            minutes_into_shift=100,
+            eff_duty=105,
+            minutes_until_handover=3,
+        )
+        actions = {(d.action, d.machine_id) for d in decisions}
+        self.assertIn(("resume", "machine-b"), actions)
+        self.assertIn(("probe", "machine-a"), actions)
+
+    def test_resting_machine_never_touched(self):
+        client = FakeClient()
+        keeper = Keeper(client)
+        decisions = keeper.plan(
+            api_ok=True,
+            states={"machine-a": "running", "machine-b": "suspended", "machine-c": "running"},
+            duty_id="machine-a",
+            next_duty_id="machine-b",
+            minutes_into_shift=10,
+            eff_duty=105,
+            minutes_until_handover=95,
+        )
+        self.assertTrue(all(d.machine_id != "machine-c" for d in decisions))
+
+    def test_heartbeat_freshness(self):
+        hb1 = Heartbeat.new("machine-a")
+        hb2 = hb1.advance()
+        self.assertTrue(heartbeat_is_fresh(hb1, hb2))
+        # Replay of the same heartbeat is not fresh.
+        self.assertFalse(heartbeat_is_fresh(hb2, hb2))
+        # Stale wall clock is not fresh.
+        self.assertFalse(
+            heartbeat_is_fresh(None, hb2, now_wall=hb2.wall_ts + 10_000)
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

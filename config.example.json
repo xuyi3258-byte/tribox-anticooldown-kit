@@ -1,0 +1,45 @@
+{
+  "_comment": "Copy to config.json and replace every placeholder. Never put credentials in this file: secrets come from environment variables only.",
+  "cooldown_minutes": 60,
+  "cooldown_tiers": [
+    120,
+    240,
+    480
+  ],
+  "idle_pause_minutes": 30,
+  "keeper": {
+    "_comment": "fail_closed must stay true: unknown API state means touch nothing.",
+    "api_timeout_seconds": 10,
+    "fail_closed": true
+  },
+  "machines": [
+    {
+      "base_url": "https://machine-a.example.com",
+      "id": "machine-a",
+      "role": "service"
+    },
+    {
+      "base_url": "https://machine-b.example.com",
+      "id": "machine-b",
+      "role": "service"
+    },
+    {
+      "base_url": "https://machine-c.example.com",
+      "id": "machine-c",
+      "role": "coordinator"
+    }
+  ],
+  "pad_skip": {
+    "_comment": "pad_minutes: hand over this long before the run cap. guard_minutes: coordinator heavy work only in the middle of a shift, this far from either handover.",
+    "guard_minutes": 45,
+    "pad_minutes": 15
+  },
+  "prewarm_minutes": 5,
+  "run_cap_minutes": 120,
+  "sentinel": {
+    "_comment": "Token is read from the SENTINEL_TOKEN environment variable / secret binding, never from this file.",
+    "base_url": "https://sentinel.example.com",
+    "enabled": false
+  },
+  "shift_minutes": 180
+}

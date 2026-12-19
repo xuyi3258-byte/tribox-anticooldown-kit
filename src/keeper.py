@@ -1,0 +1,239 @@
+"""Fail-Closed keeper skeleton.
+
+The keeper is the only component allowed to start / resume / suspend
+machines.  Its prime directive:
+
+    If the platform API answer is unknown (``api_ok`` is False, the
+    call raised, or the payload is malformed), do nothing.
+
+Fail-Open ("API failed, assume it is asleep, resume something") is how
+two machines end up awake with aligned run clocks and cool down
+together.  Fail-Closed costs availability in the worst case -- a
+handover may be delayed until the API recovers -- but it never
+*creates* a simultaneous-cooldown accident.  That trade is deliberate;
+see the README safety section.
+
+This is a skeleton: ``PlatformClient`` is an interface placeholder.
+Implement it against your provider's API, reading credentials from
+environment variables only -- never from config files or code.
+"""
+
+from __future__ import annotations
+
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Optional, Protocol
+
+from scheduler import may_touch  # when run from src/; adjust import to your layout
+
+
+class PlatformClient(Protocol):
+    """Interface placeholder for a cloud-machine provider API.
+
+    Implementations must raise (or return ``api_ok=False`` upstream) on
+    any transport / auth / parse failure.  Returning a guessed state
+    is a bug: the keeper treats "unknown" as "touch nothing".
+    """
+
+    def get_state(self, machine_id: str) -> str:
+        """Return one of: running / suspended / cooldown / down."""
+        ...
+
+    def resume(self, machine_id: str) -> None:
+        ...
+
+    def suspend(self, machine_id: str) -> None:
+        ...
+
+    def start(self, machine_id: str) -> None:
+        ...
+
+
+@dataclass
+class Heartbeat:
+    """Anti-fake-alive heartbeat.
+
+    A stale file or a replayed timestamp must not count as "alive".
+    Freshness requires all of: same boot id, a strictly advancing
+    sequence number, an advancing monotonic clock, and a wall-clock
+    age within bounds.  A machine that rebooted gets a new boot id,
+    which resets sequence expectations explicitly instead of looking
+    like a replay.
+    """
+
+    machine_id: str
+    boot_id: str
+    seq: int
+    monotonic_ts: float
+    wall_ts: float
+    fence_token: int = 0
+    state: str = "running"
+
+    @classmethod
+    def new(cls, machine_id: str, fence_token: int = 0) -> "Heartbeat":
+        return cls(
+            machine_id=machine_id,
+            boot_id=uuid.uuid4().hex,
+            seq=0,
+            monotonic_ts=time.monotonic(),
+            wall_ts=time.time(),
+            fence_token=fence_token,
+        )
+
+    def advance(self) -> "Heartbeat":
+        return Heartbeat(
+            machine_id=self.machine_id,
+            boot_id=self.boot_id,
+            seq=self.seq + 1,
+            monotonic_ts=time.monotonic(),
+            wall_ts=time.time(),
+            fence_token=self.fence_token,
+            state=self.state,
+        )
+
+
+def heartbeat_is_fresh(
+    previous: Optional[Heartbeat],
+    current: Heartbeat,
+    *,
+    now_wall: Optional[float] = None,
+    max_age_seconds: float = 180.0,
+) -> bool:
+    now = time.time() if now_wall is None else now_wall
+    if not (0.0 <= now - current.wall_ts <= max_age_seconds):
+        return False
+    if previous is None:
+        return True
+    if current.boot_id != previous.boot_id:
+        # Reboot: acceptable only if the new heartbeat itself is fresh
+        # (checked above); sequence comparison across boots is invalid.
+        return True
+    return (
+        current.seq > previous.seq
+        and current.monotonic_ts > previous.monotonic_ts
+    )
+
+
+@dataclass
+class KeeperDecision:
+    action: str  # none / resume / suspend / probe
+    machine_id: Optional[str]
+    reason: str
+
+
+@dataclass
+class Keeper:
+    """Minimal Fail-Closed decision loop (one tick = one decision set).
+
+    ``plan`` is pure: it takes observed states plus ``api_ok`` and
+    returns decisions without executing them, so it is unit-testable
+    and can be run in shadow mode ("log what you would do") before
+    being trusted with real machines.  ``execute`` is the only place
+    that calls the platform client, and it re-checks ``api_ok``.
+    """
+
+    client: PlatformClient
+    prewarm_minutes: float = 5.0
+    _last_heartbeat: dict[str, Heartbeat] = field(default_factory=dict)
+
+    def plan(
+        self,
+        *,
+        api_ok: bool,
+        states: dict[str, Optional[str]],
+        duty_id: str,
+        next_duty_id: Optional[str],
+        minutes_into_shift: float,
+        eff_duty: float,
+        minutes_until_handover: float,
+    ) -> list[KeeperDecision]:
+        if not api_ok:
+            return [KeeperDecision("none", None, "api_unknown_fail_closed")]
+
+        decisions: list[KeeperDecision] = []
+        duty_state = states.get(duty_id)
+
+        # Probe the duty machine only inside its effective-duty window.
+        if may_touch(
+            duty_state,
+            api_ok=api_ok,
+            is_duty=True,
+            minutes_into_shift=minutes_into_shift,
+            eff_duty=eff_duty,
+        ):
+            decisions.append(KeeperDecision("probe", duty_id, "duty_in_eff_window"))
+
+        # Scheduled prewarm resume of the next duty is an explicit
+        # action, not a probe.  Only inside the prewarm window, and
+        # only if it is known to be suspended (never guess).
+        if (
+            next_duty_id is not None
+            and 0.0 <= minutes_until_handover <= self.prewarm_minutes
+            and states.get(next_duty_id) == "suspended"
+        ):
+            decisions.append(
+                KeeperDecision("resume", next_duty_id, "scheduled_prewarm")
+            )
+
+        # If the duty machine is known down/cooldown and no handover is
+        # imminent, resume the next duty as emergency cover.  Unknown
+        # state (None) does not trigger this: Fail-Closed.
+        if duty_state in ("down", "cooldown") and next_duty_id is not None:
+            if states.get(next_duty_id) == "suspended":
+                decisions.append(
+                    KeeperDecision("resume", next_duty_id, "duty_unavailable_cover")
+                )
+
+        # Deliberately absent: probing, resuming or suspending resting
+        # machines.  Resting machines are left alone to idle-pause.
+        if not decisions:
+            decisions.append(KeeperDecision("none", None, "nothing_due"))
+        return decisions
+
+    def execute(self, decisions: list[KeeperDecision], *, api_ok: bool) -> list[str]:
+        """Execute decisions; refuses everything when ``api_ok`` is False."""
+        done: list[str] = []
+        if not api_ok:
+            return done
+        for d in decisions:
+            if d.machine_id is None or d.action == "none":
+                continue
+            if d.action == "resume":
+                self.client.resume(d.machine_id)
+            elif d.action == "suspend":
+                self.client.suspend(d.machine_id)
+            elif d.action == "probe":
+                # Probing = reading state through the API, not hitting
+                # the machine's public URL (which would wake it).
+                self.client.get_state(d.machine_id)
+            else:  # pragma: no cover - defensive
+                continue
+            done.append(f"{d.action}:{d.machine_id}:{d.reason}")
+        return done
+
+    def observe_heartbeat(self, hb: Heartbeat) -> bool:
+        fresh = heartbeat_is_fresh(self._last_heartbeat.get(hb.machine_id), hb)
+        if fresh:
+            self._last_heartbeat[hb.machine_id] = hb
+        return fresh
+
+
+class UnimplementedPlatformClient:
+    """Placeholder client: wire this to your provider.
+
+    Read any credential from an environment variable at call time.
+    Do not hard-code credentials, machine ids, or URLs here.
+    """
+
+    def get_state(self, machine_id: str) -> str:
+        raise NotImplementedError("implement against your provider API")
+
+    def resume(self, machine_id: str) -> None:
+        raise NotImplementedError("implement against your provider API")
+
+    def suspend(self, machine_id: str) -> None:
+        raise NotImplementedError("implement against your provider API")
+
+    def start(self, machine_id: str) -> None:
+        raise NotImplementedError("implement against your provider API")

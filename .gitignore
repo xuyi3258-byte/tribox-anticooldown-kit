@@ -1,0 +1,27 @@
+# Secrets and local config -- never commit these
+.env
+.env.*
+!.env.example
+config.json
+*.key
+*.pem
+*secret*
+*credential*
+*token*
+
+# Runtime data and logs
+data/
+*.log
+pending.json
+pending.json.corrupt.*
+*.corrupt.*
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
