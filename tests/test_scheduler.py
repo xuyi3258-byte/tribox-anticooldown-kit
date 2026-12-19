@@ -62,6 +62,11 @@ class EffDutyTests(unittest.TestCase):
     def test_pad_handover(self):
         self.assertTrue(should_pad_handover(105, 120, pad_minutes=15))
         self.assertFalse(should_pad_handover(104, 120, pad_minutes=15))
+        # Misconfigured pad >= cap must not be trivially true below 0.
+        self.assertFalse(should_pad_handover(-1, 10, pad_minutes=15))
+        self.assertTrue(should_pad_handover(0, 10, pad_minutes=15))
+        with self.assertRaises(ValueError):
+            should_pad_handover(0, 120, pad_minutes=-5)
 
 
 class MayTouchTests(unittest.TestCase):

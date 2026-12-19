@@ -316,13 +316,22 @@ class Keeper:
             for d in uniq:
                 if d.machine_id is None or d.action == "none":
                     continue
-                if d.action == "resume":
-                    self.client.resume(d.machine_id)
-                elif d.action == "suspend":
-                    self.client.suspend(d.machine_id)
-                elif d.action == "probe":
-                    self.client.get_state(d.machine_id)
-                else:  # pragma: no cover - defensive
+                try:
+                    if d.action == "resume":
+                        self.client.resume(d.machine_id)
+                    elif d.action == "suspend":
+                        self.client.suspend(d.machine_id)
+                    elif d.action == "probe":
+                        self.client.get_state(d.machine_id)
+                    else:  # pragma: no cover - defensive
+                        continue
+                except Exception:
+                    # One failing provider call must not abort the
+                    # rest of the tick or lose the tick ledger (which
+                    # would re-apply earlier actions on retry).  The
+                    # failed action is reported, not hidden; the next
+                    # tick's plan re-decides it from observed state.
+                    done.append(f"error:{d.action}:{d.machine_id}:{d.reason}")
                     continue
                 done.append(f"{d.action}:{d.machine_id}:{d.reason}")
             if tick_id is not None:
@@ -332,6 +341,14 @@ class Keeper:
         return done
 
     def observe_heartbeat(self, hb: Heartbeat) -> bool:
+        # A fence above the arbiter ceiling is corrupt/forged; storing
+        # it would poison this machine's slot (every legitimate later
+        # heartbeat would look stale by comparison).
+        max_fence = self.arbiter.max_fence if self.arbiter else 1_000_000_000
+        if (isinstance(hb.fence_token, bool)
+                or not isinstance(hb.fence_token, int)
+                or not 0 <= hb.fence_token <= max_fence):
+            return False
         with self._lock:
             prev = self._last_heartbeat.get(hb.machine_id)
             # A heartbeat carrying an older fence than one already seen

@@ -212,8 +212,17 @@ def should_pad_handover(
     run_cap_minutes: float,
     pad_minutes: float = 15.0,
 ) -> bool:
-    """True when the duty machine must hand over now to beat its cap."""
-    return run_minutes >= run_cap_minutes - pad_minutes
+    """True when the duty machine must hand over now to beat its cap.
+
+    A pad at/above the cap is a misconfiguration, not "hand over at
+    minute zero": clamp the threshold at 0 so the result is still
+    monotone in run_minutes instead of trivially true for negatives.
+    """
+    if pad_minutes < 0 or run_cap_minutes <= 0:
+        # A negative pad pushes the threshold past the cap itself --
+        # the exact collision this function exists to prevent.
+        raise ValueError("pad_minutes >= 0 and run_cap_minutes > 0 required")
+    return run_minutes >= max(0.0, run_cap_minutes - pad_minutes)
 
 
 # ---------------------------------------------------------------------------
@@ -563,8 +572,16 @@ class PendingQueue:
         done = [i for i in self.items if i.get("status") == "done"]
         if len(done) <= self.keep_done:
             return
-        drop = {id(i) for i in done[: len(done) - self.keep_done]}
-        self.items = [i for i in self.items if id(i) not in drop]
+        # Drop by position, not object identity: identity only works
+        # while the same dict objects are alive in this list.
+        excess = len(done) - self.keep_done
+        kept: list[dict[str, Any]] = []
+        for item in self.items:
+            if excess > 0 and item.get("status") == "done":
+                excess -= 1
+                continue
+            kept.append(item)
+        self.items = kept
 
     def enqueue(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Add an item for ``target``, superseding that target's

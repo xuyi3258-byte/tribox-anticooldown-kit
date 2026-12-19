@@ -75,4 +75,24 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(len(q.pending()),1)
             self.assertLessEqual(len(q),3)
 
+    def test_execute_one_failure_does_not_abort_tick(self):
+        class Flaky(FakeClient):
+            def resume(self,m):
+                if m=="bad": raise RuntimeError("provider down")
+                super().resume(m)
+        c=Flaky(); k=Keeper(c)
+        out=k.execute([KeeperDecision("resume","bad","x"),
+                       KeeperDecision("resume","good","y")],api_ok=True,tick_id="t9")
+        self.assertIn("error:resume:bad:x",out)
+        self.assertIn("resume:good:y",out)
+        self.assertEqual(c.calls,[("resume","good")])
+        # tick ledger recorded despite the failure: no re-apply on retry
+        self.assertEqual(k.execute([KeeperDecision("resume","good","y")],
+                                   api_ok=True,tick_id="t9"),[])
+    def test_heartbeat_forged_fence_rejected(self):
+        k=Keeper(FakeClient())
+        hb=Heartbeat.new("a",fence_token=10**12)
+        self.assertFalse(k.observe_heartbeat(hb))
+        self.assertTrue(k.observe_heartbeat(Heartbeat.new("a",fence_token=5)))
+
 if __name__=="__main__": unittest.main()
