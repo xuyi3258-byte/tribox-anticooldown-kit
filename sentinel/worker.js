@@ -131,10 +131,16 @@ function rateLimited(request) {
   const count = (rateBuckets.get(key) || 0) + 1;
   rateBuckets.set(key, count);
   if (rateBuckets.size > 10000) {
-    // Evict expired minute buckets only -- clearing everything would
-    // hand every abuser a fresh allowance at once.
+    // Evict expired minute buckets first -- clearing everything
+    // would hand every abuser a fresh allowance at once.  If a
+    // same-minute flood still exceeds the cap, evict oldest-inserted
+    // buckets so the Map itself cannot grow without bound.
     for (const k of rateBuckets.keys()) {
       if (!k.endsWith(`:${minute}`)) rateBuckets.delete(k);
+    }
+    for (const k of rateBuckets.keys()) {
+      if (rateBuckets.size <= 10000) break;
+      if (k !== key) rateBuckets.delete(k);
     }
   }
   return count > RATE_LIMIT_PER_MINUTE;
@@ -173,6 +179,14 @@ async function readState(env) {
   } catch (_) { /* KV copy may still exist */ }
   const valid = candidates.filter(
     (s) => s && Number.isSafeInteger(s.fence) && s.fence >= 0 && s.fence <= MAX_FENCE
+      && Number.isSafeInteger(s.seq) && s.seq >= 0
+      && (s.updatedAt == null || Number.isFinite(s.updatedAt))
+      && (s.lastHeartbeatAt == null || Number.isFinite(s.lastHeartbeatAt))
+      && typeof s.dutyId === "string" && s.dutyId.length > 0
+      && (s.consecutiveFailures == null
+          || (Number.isSafeInteger(s.consecutiveFailures) && s.consecutiveFailures >= 0))
+      && (s.dutyResumedAt == null || Number.isFinite(s.dutyResumedAt))
+      && (s.lastWakeAttemptAt == null || Number.isFinite(s.lastWakeAttemptAt))
   );
   if (!valid.length) return null;
   valid.sort((a, b) =>
@@ -189,7 +203,11 @@ async function writeState(env, state) {
   try {
     await caches.default.put(
       new Request("https://sentinel-state.example.com/" + STATE_KEY),
-      new Response(JSON.stringify(state), { headers: { "content-type": "application/json", "cache-control": "no-store" } })
+      new Response(JSON.stringify(state), { headers: { "content-type": "application/json",
+        // Internal virtual URL, never served externally: it MUST be
+        // cacheable or the Cache API redundancy layer is a no-op.
+        // (HTTP responses to clients keep NO_STORE, see below.)
+        "cache-control": "public, max-age=3600" } })
     );
   } catch (_) { /* KV is the durable copy */ }
 }
@@ -332,11 +350,18 @@ async function scheduledTick(env) {
   // is not dead, it is booting.  Wait out the tolerance window and
   // require consecutive failures before waking anyone.
   const sinceResume = Date.now() - (state.dutyResumedAt || 0);
+  if (sinceResume < COLD_START_TOLERANCE_MS) {
+    // Booting, not dead: do NOT accumulate failures during the
+    // tolerance window, or the first probe after it expires
+    // instantly crosses the threshold and wakes a standby.
+    return { action: "wait", reason: "cold_start_tolerance",
+             failures: state.consecutiveFailures || 0 };
+  }
   state.consecutiveFailures = (state.consecutiveFailures || 0) + 1;
   state.updatedAt = Date.now();
-  if (sinceResume < COLD_START_TOLERANCE_MS || state.consecutiveFailures < FAILURE_THRESHOLD) {
+  if (state.consecutiveFailures < FAILURE_THRESHOLD) {
     await writeStateIfUnchanged(env, state, state._readVersion);
-    return { action: "wait", reason: "cold_start_tolerance", failures: state.consecutiveFailures };
+    return { action: "wait", reason: "failure_threshold_wait", failures: state.consecutiveFailures };
   }
 
   // Wake at most one standby: the designated next duty, nothing else.
@@ -357,7 +382,22 @@ async function scheduledTick(env) {
   // re-resumed every cron minute.
   if (sinceAttempt < WAKE_RETRY_COOLDOWN_MS) {
     await writeStateIfUnchanged(env, state, state._readVersion);
-    return { action: "wait", reason: "wake_retry_cooldown", needsWake: true };
+    return { action: "wait", reason: "wake_retry_cooldown", needsWake: Boolean(state.needsWake) };
+  }
+  // The health probe above can block ~8s; a handover heartbeat may
+  // have landed meanwhile.  Waking on the stale assignment would
+  // resume a now-resting machine with no lastWake record (the
+  // version-checked write below would be abandoned).  Re-read and
+  // re-validate assignment + heartbeat freshness BEFORE waking.
+  const latest = await readState(env);
+  const latestVersion = latest
+    ? `${latest.fence}:${latest.seq || 0}:${latest.lastHeartbeatAt || 0}`
+    : null;
+  if (latestVersion !== state._readVersion) {
+    return { action: "none", reason: "state_changed_before_wake" };
+  }
+  if (Date.now() - (latest.lastHeartbeatAt || 0) > HEARTBEAT_STALE_MS) {
+    return { action: "none", reason: "heartbeat_stale", needsWake: true };
   }
   let result;
   try {
@@ -488,7 +528,8 @@ export default {
         dutyResumedAt: dutyResumedAtMs != null && dutyResumedAtMs > 0
           ? dutyResumedAtMs
           : (dutyChanged ? Date.now() : (current && current.dutyResumedAt) || 0),
-        consecutiveFailures: dutyChanged ? 0 : (current ? current.consecutiveFailures || 0 : 0),
+        consecutiveFailures: (dutyChanged || recoveredFromStale)
+          ? 0 : (current ? current.consecutiveFailures || 0 : 0),
         needsWake: (dutyChanged || recoveredFromStale)
           ? false : (current ? Boolean(current.needsWake) : false),
         // Wake bookkeeping belongs to the old duty's incident;

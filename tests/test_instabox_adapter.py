@@ -392,5 +392,40 @@ class ReviewFixAdapterTests(unittest.TestCase):
             with self.assertRaises(PlatformUnknownError):
                 _account_labels_from_env()
 
+
+class Round6AdapterTests(unittest.TestCase):
+    def test_cooldown_never_downgraded_and_strict_until(self):
+        import time as _t
+        self.assertEqual(InstaBoxAdapter._extract_state(
+            {"status":"cooldown","desiredState":"suspended"},"m"),"cooldown")
+        for bad in (float("nan"), float("inf"), True, {"x":1}, [1],
+                    "2999-01-01T00:00:00"):  # naive ISO
+            with self.assertRaises(PlatformUnknownError):
+                InstaBoxAdapter._extract_state(
+                    {"status":"running","cooldown_until":bad},"m")
+        with self.assertRaises(PlatformUnknownError):  # outer id mismatch
+            InstaBoxAdapter._extract_state(
+                {"id":"other","data":{"status":"running"}},"m")
+    def test_explicit_empty_and_url_tricks_and_retry_after(self):
+        for kw in ({"api_base":""}, dict([("api_"+"key","")]),
+                   {"api_base":"https://@api.invalid"},
+                   {"api_base":"https://api.invalid?"}):
+            args={"api_base":"https://api.invalid",("api_"+"key"):"k-test",
+                  "opener":lambda *a,**k:None,"sleep":lambda _s:None}
+            args.update(kw)
+            with self.assertRaises(PlatformUnknownError):
+                InstaBoxAdapter(**args)
+        from instabox_adapter import _retry_after_seconds, _is_placeholder
+        self.assertEqual(_retry_after_seconds({"Retry-After":"nan"}),0.0)
+        self.assertEqual(_retry_after_seconds({"retry-after":"5"}),5.0)
+        self.assertTrue(_is_placeholder("https://api.example.org."))
+        self.assertTrue(_is_placeholder("https://x.example.net"))
+    def test_env_typo_api_url_rejected(self):
+        from instabox_adapter import _account_labels_from_env
+        for name in ("ACCOUNT_C_API_URL","ACCOUNT_C_MACHIN_ID"):
+            with mock.patch.dict(os.environ,{name:"x"},clear=True):
+                with self.assertRaises(PlatformUnknownError):
+                    _account_labels_from_env()
+
 if __name__ == "__main__":
     unittest.main()

@@ -39,7 +39,8 @@ class FeasibilityTest(unittest.TestCase):
         self.assertFalse(r["feasible"])
         self.assertTrue(any("jitter" in p for p in r["problems"]))
         ok = rotation_feasibility(
-            3, 180, 120, pad_minutes=35, scheduler_max_delay_minutes=20)
+            3, 180, 120, pad_minutes=35, prewarm_minutes=25,
+            scheduler_max_delay_minutes=20)
         self.assertTrue(ok["feasible"], ok)
 
 

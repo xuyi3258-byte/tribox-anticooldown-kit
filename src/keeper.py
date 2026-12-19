@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import sys
 import threading
 import time
@@ -117,6 +118,8 @@ def heartbeat_is_fresh(
     clock_skew_seconds: float = 5.0,
     retired_boot_ids: frozenset = frozenset(),
 ) -> bool:
+    if isinstance(current.seq, bool) or not isinstance(current.seq, int) or current.seq < 0:
+        return False
     now = time.time() if now_wall is None else now_wall
     # Small clock skew is normal; a heartbeat a few seconds "from the
     # future" is not a replay.  Beyond the tolerance it is rejected.
@@ -127,11 +130,10 @@ def heartbeat_is_fresh(
     if previous is None:
         return True
     if current.boot_id != previous.boot_id:
-        # Reboot: acceptable only if the new heartbeat itself is fresh
-        # (checked above); sequence comparison across boots is invalid.
-        # The old boot is retired by Keeper.observe_heartbeat so its
-        # packets can never be replayed afterwards.
-        return True
+        # Reboot: sequence comparison across boots is invalid, but a
+        # delayed packet from an OLD boot must not retire the new
+        # one -- require wall-clock order (within skew tolerance).
+        return current.wall_ts >= previous.wall_ts - clock_skew_seconds
     return (
         current.seq > previous.seq
         and current.monotonic_ts > previous.monotonic_ts
@@ -179,36 +181,90 @@ class Keeper:
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def __post_init__(self) -> None:
-        if self.state_path and Path(self.state_path).exists():
-            data = json.loads(Path(self.state_path).read_text(encoding="utf-8"))
-            for mid, hb in data.get("heartbeats", {}).items():
-                self._last_heartbeat[mid] = Heartbeat(**hb)
-            raw_ticks = data.get("executed_ticks", {})
-            if isinstance(raw_ticks, list):  # legacy format
-                now = time.time()
-                raw_ticks = {str(x): now for x in raw_ticks}
-            self._executed_ticks = {str(k): float(v) for k, v in raw_ticks.items()}
-            self._tick_seq = int(data.get("tick_seq", 0))
-            self._pending_intent = data.get("pending_intent")
-            self._retired_boots = {str(k): [str(b) for b in v]
-                                    for k, v in data.get("retired_boots", {}).items()}
+        with self._lock, self._flock():
+            self._load_from_disk()
 
-    def _persist(self) -> None:
+    def _load_from_disk(self) -> None:
+        """Reload persisted state.  MUST be called under _flock before
+        every read-modify-write: two keeper processes sharing a
+        state_path (overlapping cron, rolling restart) otherwise
+        re-execute finished ticks, accept replayed heartbeats and
+        overwrite each other's ledgers from stale memory."""
+        if not self.state_path or not Path(self.state_path).exists():
+            return
+        data = json.loads(Path(self.state_path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("corrupt keeper state; expected JSON object")
+        hbs = data.get("heartbeats", {})
+        if not isinstance(hbs, dict):
+            raise ValueError("corrupt keeper state; heartbeats must be object")
+        heartbeats = {}
+        for mid, hb in hbs.items():
+            if not isinstance(hb, dict):
+                raise ValueError("corrupt keeper state; heartbeat must be object")
+            try:
+                heartbeats[str(mid)] = Heartbeat(**hb)
+            except TypeError as exc:
+                raise ValueError(f"corrupt keeper state; bad heartbeat {mid!r}") from exc
+        raw_ticks = data.get("executed_ticks", {})
+        if isinstance(raw_ticks, list):  # legacy format
+            now = time.time()
+            raw_ticks = {str(x): now for x in raw_ticks}
+        if not isinstance(raw_ticks, dict):
+            raise ValueError("corrupt keeper state; executed_ticks must be object")
+        executed = {str(k2): float(v) for k2, v in raw_ticks.items()}
+        tick_seq = data.get("tick_seq", 0)
+        if isinstance(tick_seq, bool) or not isinstance(tick_seq, int) or tick_seq < 0:
+            raise ValueError("corrupt keeper state; tick_seq must be non-negative int")
+        retired_raw = data.get("retired_boots", {})
+        if not isinstance(retired_raw, dict):
+            raise ValueError("corrupt keeper state; retired_boots must be object")
+        retired = {str(k2): [str(b) for b in v] for k2, v in retired_raw.items()}
+        pending = data.get("pending_intent")
+        if pending is not None and not isinstance(pending, dict):
+            raise ValueError("corrupt keeper state; pending_intent must be object/null")
+        if pending is not None:
+            acts = pending.get("actions")
+            if (not isinstance(pending.get("tick_id"), str)
+                    or not isinstance(acts, list)
+                    or any(not isinstance(a, (list, tuple)) or len(a) != 3
+                           for a in acts)):
+                raise ValueError("corrupt keeper state; bad pending_intent actions")
+        # Commit only after every field validated.
+        self._last_heartbeat = heartbeats
+        self._executed_ticks = executed
+        self._tick_seq = tick_seq
+        self._pending_intent = pending
+        self._retired_boots = retired
+
+    @staticmethod
+    def _pruned_ticks(ticks: dict) -> dict:
+        cutoff = time.time() - 7 * 24 * 3600
+        ticks = {k2: v for k2, v in ticks.items() if v >= cutoff}
+        if len(ticks) > 1000:
+            ticks = dict(sorted(ticks.items(), key=lambda kv: kv[1])[-1000:])
+        return ticks
+
+    def _state_payload(self, *, heartbeats=None, executed=None, tick_seq=None,
+                       pending="__keep__", retired=None) -> dict:
+        return {
+            "heartbeats": {m: vars(h) for m, h in
+                           (self._last_heartbeat if heartbeats is None else heartbeats).items()},
+            "executed_ticks": self._pruned_ticks(
+                self._executed_ticks if executed is None else executed),
+            "tick_seq": self._tick_seq if tick_seq is None else tick_seq,
+            "pending_intent": self._pending_intent if pending == "__keep__" else pending,
+            "retired_boots": self._retired_boots if retired is None else retired,
+        }
+
+    def _persist(self, payload: Optional[dict] = None) -> None:
+        # Prune even without a state_path: a long-lived in-memory
+        # keeper must not grow the tick ledger without bound.
+        self._executed_ticks = self._pruned_ticks(self._executed_ticks)
         if not self.state_path:
             return
-        cutoff = time.time() - 7 * 24 * 3600
-        self._executed_ticks = {
-            k: v for k, v in self._executed_ticks.items() if v >= cutoff}
-        if len(self._executed_ticks) > 1000:
-            keep = sorted(self._executed_ticks.items(), key=lambda kv: kv[1])[-1000:]
-            self._executed_ticks = dict(keep)
-        _atomic_write_json(Path(self.state_path), {
-            "heartbeats": {m: vars(h) for m, h in self._last_heartbeat.items()},
-            "executed_ticks": self._executed_ticks,
-            "tick_seq": self._tick_seq,
-            "pending_intent": self._pending_intent,
-            "retired_boots": self._retired_boots,
-        })
+        _atomic_write_json(Path(self.state_path),
+                           payload if payload is not None else self._state_payload())
 
     def _flock(self):
         return _file_lock(Path(self.state_path)) if self.state_path else contextlib.nullcontext()
@@ -229,9 +285,22 @@ class Keeper:
     ) -> list[KeeperDecision]:
         if not api_ok:
             return [KeeperDecision("none", None, "api_unknown_fail_closed")]
+        # Fail-Closed on malformed inputs instead of crashing the
+        # tick (TypeError on None/NaN comparisons) or acting on them.
+        _nums = [minutes_into_shift, eff_duty, minutes_until_handover,
+                 suspend_after_minutes, self.prewarm_minutes]
+        if minutes_since_handover is not None:
+            _nums.append(minutes_since_handover)
+        if (not isinstance(duty_id, str) or not duty_id
+                or not isinstance(states, dict)
+                or any(isinstance(v, bool) or not isinstance(v, (int, float))
+                       or not math.isfinite(v) for v in _nums)):
+            return [KeeperDecision("none", None, "invalid_input_fail_closed")]
 
         decisions: list[KeeperDecision] = []
         duty_state = states.get(duty_id)
+        if next_duty_id == duty_id:
+            next_duty_id = None  # config guard: duty is not its own cover
 
         # Probe the duty machine only inside its effective-duty window.
         if may_touch(
@@ -278,7 +347,11 @@ class Keeper:
         others_known_idle = all(
             st in ("suspended", "cooldown", "down")
             for mid, st in states.items() if mid != duty_id)
-        if (duty_state == "suspended" and others_known_idle
+        # Never wake two machines in one tick: if prewarm/cover
+        # already resumes the next duty, cold-starting the duty too
+        # aligns both run clocks -- the accident this kit prevents.
+        already_waking = any(d.action in ("resume", "start") for d in decisions)
+        if (not already_waking and duty_state == "suspended" and others_known_idle
                 and (next_duty_id is None
                      or next_state in ("suspended", "cooldown", "down"))):
             decisions.append(
@@ -286,7 +359,7 @@ class Keeper:
             )
         # Duty known down and nobody running/unknown: start the duty
         # machine itself (provider "start" for a stopped machine).
-        if (duty_state == "down" and others_known_idle
+        if (not already_waking and duty_state == "down" and others_known_idle
                 and (next_duty_id is None
                      or next_state in ("suspended", "cooldown", "down"))):
             decisions.append(
@@ -365,38 +438,66 @@ class Keeper:
         provider idempotency keys used where available.
         """
         done: list[str] = []
+        if tick_id is not None and (not isinstance(tick_id, str) or tick_id == ""):
+            raise ValueError("tick_id must be a non-empty string or None")
         if not api_ok:
             return done
         with self._lock, self._flock():
+            self._load_from_disk()  # cross-process: never act on stale memory
             if self.arbiter is not None:
                 if self.fence_token is None or not self.arbiter.accept(
                         self.holder_id, self.fence_token):
                     return done  # stale coordinator: touch nothing
             if tick_id is not None and tick_id in self._executed_ticks:
                 return done
+            # An unresolved intent from another tick must never be
+            # silently overwritten: the caller must retry THAT tick
+            # (recovery re-checks live state) before new work runs.
+            if (self._pending_intent
+                    and self._pending_intent.get("tick_id") != tick_id
+                    and any(d.action in ("resume", "suspend", "start")
+                            for d in decisions)):
+                # Writes blocked until the crashed tick is retried;
+                # probe-only ticks may still run.
+                return [f"pending_intent_unresolved:"
+                        f"{self._pending_intent.get('tick_id')}"]
             seen: set[tuple[str, Optional[str]]] = set()
             uniq = []
             for d in decisions:
                 if (d.action, d.machine_id) not in seen:
                     seen.add((d.action, d.machine_id)); uniq.append(d)
             # Crash-atomicity: persist intent BEFORE any platform
-            # call.  If we crash after the provider applied an action
-            # but before the ledger write, the next run with the same
-            # tick_id sees the intent and re-checks live state per
-            # action (already-running resume / already-suspended
-            # suspend are skipped), instead of blindly re-applying.
+            # call (disk first, then commit memory -- a failed write
+            # leaves both untouched).  If we crash after the provider
+            # applied an action but before the ledger write, the next
+            # run with the same tick_id sees the intent and re-checks
+            # live state per action instead of blindly re-applying.
             recovering = bool(tick_id and self._pending_intent
                               and self._pending_intent.get("tick_id") == tick_id)
+            if recovering:
+                # Replay the STORED intent, not whatever decisions
+                # the caller happened to pass on retry.
+                uniq = [KeeperDecision(str(a), m, str(r)) for a, m, r
+                        in self._pending_intent.get("actions", [])]
             if tick_id is not None and not recovering:
-                self._tick_seq += 1
-                self._pending_intent = {
-                    "tick_id": tick_id, "seq": self._tick_seq,
+                new_seq = self._tick_seq + 1
+                intent = {
+                    "tick_id": tick_id, "seq": new_seq,
                     "actions": [[d.action, d.machine_id, d.reason] for d in uniq],
                     "at": time.time()}
-                self._persist()
+                self._persist(self._state_payload(tick_seq=new_seq, pending=intent))
+                self._tick_seq, self._pending_intent = new_seq, intent
             for d in uniq:
                 if d.machine_id is None or d.action == "none":
                     continue
+                # Re-validate fencing before EVERY write: a slow first
+                # action may span another coordinator taking a newer
+                # token; stale-token writes must stop mid-tick.
+                if self.arbiter is not None and d.action in ("resume", "suspend", "start"):
+                    if self.fence_token is None or not self.arbiter.accept(
+                            self.holder_id, self.fence_token):
+                        done.append(f"fenced:{d.action}:{d.machine_id}:{d.reason}")
+                        break
                 try:
                     if d.action == "probe":
                         state = self.client.get_state(d.machine_id)
@@ -406,11 +507,20 @@ class Keeper:
                             done.append(f"probe:{d.machine_id}:{state}:{d.reason}")
                         continue
                     if recovering:
-                        # Confirm outcome before re-applying anything.
+                        # Fail-Closed recovery: skip if already at the
+                        # target; replay ONLY from the expected
+                        # pre-state; cooldown/unknown/anything else
+                        # means the world changed -- do not touch.
                         live = self.client.get_state(d.machine_id)
                         if (d.action in ("resume", "start") and live == "running") or \
                            (d.action == "suspend" and live == "suspended"):
                             done.append(f"already:{d.action}:{d.machine_id}:{d.reason}")
+                            continue
+                        expected = {"resume": "suspended", "start": "down",
+                                    "suspend": "running"}.get(d.action)
+                        if live != expected:
+                            done.append(
+                                f"skip_recover:{d.action}:{d.machine_id}:{live}:{d.reason}")
                             continue
                     if d.action == "resume":
                         self.client.resume(d.machine_id)
@@ -425,40 +535,65 @@ class Keeper:
                     continue
                 done.append(f"{d.action}:{d.machine_id}:{d.reason}")
             if tick_id is not None:
-                self._executed_ticks[tick_id] = time.time()
-                self._pending_intent = None
-                self._persist()
+                # Partial failure still records the tick (contract):
+                # re-applying a half-done tick is worse than skipping.
+                new_ticks = dict(self._executed_ticks)
+                new_ticks[tick_id] = time.time()
+                new_ticks = self._pruned_ticks(new_ticks)
+                self._persist(self._state_payload(executed=new_ticks, pending=None))
+                self._executed_ticks, self._pending_intent = new_ticks, None
+            else:
+                self._executed_ticks = self._pruned_ticks(self._executed_ticks)
         return done
 
     def observe_heartbeat(self, hb: Heartbeat) -> bool:
         # A fence above the arbiter ceiling is corrupt/forged; storing
         # it would poison this machine's slot (every legitimate later
         # heartbeat would look stale by comparison).
+        if (not isinstance(hb.machine_id, str) or not hb.machine_id
+                or not isinstance(hb.boot_id, str) or not hb.boot_id
+                or isinstance(hb.wall_ts, bool)
+                or not isinstance(hb.wall_ts, (int, float))
+                or not math.isfinite(hb.wall_ts)
+                or isinstance(hb.monotonic_ts, bool)
+                or not isinstance(hb.monotonic_ts, (int, float))
+                or not math.isfinite(hb.monotonic_ts)):
+            return False
         max_fence = self.arbiter.max_fence if self.arbiter else 1_000_000_000
         if (isinstance(hb.fence_token, bool)
                 or not isinstance(hb.fence_token, int)
                 or not 0 <= hb.fence_token <= max_fence):
             return False
-        if self.arbiter is not None and hb.fence_token < self.arbiter.current_token:
-            return False  # older term than the arbiter's current token
+        if self.arbiter is not None:
+            # Reload the arbiter under its lock, and require EXACTLY
+            # the current token: a forged future-but-in-range token
+            # (e.g. max_fence-1) would otherwise poison the slot so
+            # every real heartbeat afterwards looks stale.  The
+            # arbiter is the sole issuer; peers adopt via observe().
+            cur_token, _holder = self.arbiter.current()
+            if hb.fence_token != cur_token:
+                return False
         with self._lock, self._flock():
+            self._load_from_disk()
             prev = self._last_heartbeat.get(hb.machine_id)
-            # A heartbeat carrying an older fence than one already seen
-            # from this machine is a stale coordinator replay.
             if prev is not None and hb.fence_token < prev.fence_token:
                 return False
             retired = frozenset(self._retired_boots.get(hb.machine_id, []))
             fresh = heartbeat_is_fresh(prev, hb, retired_boot_ids=retired)
             if fresh:
+                new_heartbeats = dict(self._last_heartbeat)
+                new_retired = {m: list(b) for m, b in self._retired_boots.items()}
                 if prev is not None and prev.boot_id != hb.boot_id:
-                    boots = self._retired_boots.setdefault(hb.machine_id, [])
+                    boots = new_retired.setdefault(hb.machine_id, [])
                     if prev.boot_id not in boots:
                         boots.append(prev.boot_id)
-                    self._retired_boots[hb.machine_id] = boots[-16:]
-                self._last_heartbeat[hb.machine_id] = hb
-                self._persist()
+                    new_retired[hb.machine_id] = boots[-16:]
+                new_heartbeats[hb.machine_id] = hb
+                # Disk first, then commit memory (no tearing).
+                self._persist(self._state_payload(
+                    heartbeats=new_heartbeats, retired=new_retired))
+                self._last_heartbeat, self._retired_boots = new_heartbeats, new_retired
             return fresh
-
 
 class UnimplementedPlatformClient:
     """Placeholder client: wire this to your provider.

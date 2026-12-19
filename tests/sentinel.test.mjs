@@ -32,7 +32,8 @@ async function heartbeat(env, body) {
   const res = await worker.fetch(
     new Request("https://sentinel.invalid/heartbeat", {
       method: "POST",
-      headers: { "x-sentinel-token": "test-token-not-real" },
+      headers: { "x-sentinel-token": "test-token-not-real",
+        "cf-connecting-ip": `192.0.2.${Math.floor(Math.random()*250)+1}-${Date.now()}-${Math.random()}` },
       body: JSON.stringify(body),
     }),
     env,
@@ -247,4 +248,62 @@ test("heartbeat recovers heartbeat_stale; lastWakeAt preserved", async () => {
   assert.equal(after.needsWake, false);
   assert.equal(after.lastWakeReason, null);
   assert.equal(after.lastWakeAt, 12345);
+});
+
+test("cold-start tolerance does not accumulate failures", async () => {
+  const { env, store } = makeEnv({ SENTINEL_MODE: "probe_only" });
+  stubFetch(async () => new Response("down", { status: 503 }));
+  await heartbeat(env, { dutyId: "machine-a", nextDutyId: "machine-b",
+    fence: 1, seq: 1, dutyResumedAt: Math.floor(Date.now()/1000) });
+  for (let i = 0; i < 5; i++) {
+    const r = await tick(env);
+    assert.equal(r.reason, "cold_start_tolerance");
+  }
+  assert.equal(store.get("sentinel-state-v1").consecutiveFailures, 0);
+});
+
+test("handover during health probe: no wake on stale assignment", async () => {
+  const { env, store } = makeEnv({ SENTINEL_MODE: "wake",
+    PROVIDER_API_BASE: "https://api.invalid", PROVIDER_CREDENTIAL_B: "key-b-not-real" });
+  let handedOver = false;
+  const calls = stubFetch(async (url) => {
+    if (url.endsWith("/health")) {
+      if (!handedOver) {
+        handedOver = true;
+        // Keeper completes A->B handover while probe is in flight.
+        await heartbeat(env, { dutyId: "machine-b", nextDutyId: "machine-a",
+          fence: 2, seq: 1, dutyResumedAt: 1 });
+      }
+      return new Response("down", { status: 503 });
+    }
+    return new Response("{}", { status: 200 });
+  });
+  await heartbeat(env, { dutyId: "machine-a", nextDutyId: "machine-b",
+    fence: 1, seq: 1, dutyResumedAt: 1 });
+  const st = store.get("sentinel-state-v1");
+  st.consecutiveFailures = 2; store.set("sentinel-state-v1", st);
+  const result = await tick(env);
+  assert.equal(result.reason, "state_changed_before_wake");
+  assert.ok(calls.every((c) => !c.url.includes("/resume")));
+});
+
+test("stale recovery clears consecutiveFailures; invalid seq state ignored", async () => {
+  const { env, store } = makeEnv({ SENTINEL_MODE: "probe_only" });
+  stubFetch(async () => new Response("down", { status: 503 }));
+  await heartbeat(env, { dutyId: "machine-a", nextDutyId: "machine-b",
+    fence: 1, seq: 1, dutyResumedAt: 1 });
+  await tick(env); await tick(env); await tick(env);
+  let st = store.get("sentinel-state-v1");
+  assert.ok(st.consecutiveFailures >= 3);
+  st.lastHeartbeatAt = Date.now() - 20 * 60 * 1000;
+  store.set("sentinel-state-v1", st);
+  await tick(env); // marks heartbeat_stale
+  await heartbeat(env, { dutyId: "machine-a", nextDutyId: "machine-b",
+    fence: 1, seq: 2, dutyResumedAt: 1 });
+  st = store.get("sentinel-state-v1");
+  assert.equal(st.consecutiveFailures, 0);
+  // Corrupt stored seq must not shadow / be acted on.
+  st.seq = 1e30; store.set("sentinel-state-v1", st);
+  const r = await tick(env);
+  assert.equal(r.reason, "no_state");
 });

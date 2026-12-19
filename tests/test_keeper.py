@@ -1,7 +1,7 @@
 import sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
-from keeper import Heartbeat, Keeper, KeeperDecision
+from keeper import Heartbeat, Keeper, KeeperDecision, heartbeat_is_fresh
 from scheduler import FencingArbiter, PendingQueue, RefreshEpoch
 
 class FakeClient:
@@ -114,5 +114,68 @@ class ExecuteRecoveryTests(unittest.TestCase):
             out=k2.execute([KeeperDecision("resume","b","x")],api_ok=True,tick_id="t-crash")
             self.assertEqual(out,["already:resume:b:x"])
             self.assertNotIn(("resume","b"),c.calls)
+
+
+class Round6KeeperTests(unittest.TestCase):
+    def _plan(self, states, duty, nxt, until):
+        return Keeper(FakeClient()).plan(
+            api_ok=True, states=states, duty_id=duty, next_duty_id=nxt,
+            minutes_into_shift=10, eff_duty=105, minutes_until_handover=until)
+    def test_plan_never_wakes_two_machines(self):
+        # duty down + next suspended: cover only, no duty cold-start
+        d=self._plan({"a":"down","b":"suspended","c":"suspended"},"a","b",90)
+        wakes=[x for x in d if x.action in ("resume","start")]
+        self.assertEqual([(x.action,x.machine_id) for x in wakes],[("resume","b")])
+        # duty suspended inside prewarm: prewarm only
+        d=self._plan({"a":"suspended","b":"suspended"},"a","b",3)
+        wakes=[x for x in d if x.action in ("resume","start")]
+        self.assertEqual([(x.action,x.machine_id) for x in wakes],[("resume","b")])
+        # duty == next config guard: single cold start
+        d=self._plan({"a":"suspended","b":"suspended"},"a","a",90)
+        wakes=[x for x in d if x.action in ("resume","start")]
+        self.assertEqual([(x.action,x.machine_id) for x in wakes],[("resume","a")])
+    def test_cross_process_reload_no_reexecute(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=str(Path(td)/"k.json"); c=FakeClient()
+            k1=Keeper(c,state_path=path); k2=Keeper(c,state_path=path)
+            dec=[KeeperDecision("resume","b","x")]
+            k1.execute(dec,api_ok=True,tick_id="t1")
+            # k2 was constructed before t1 ran; reload must see ledger
+            self.assertEqual(k2.execute(dec,api_ok=True,tick_id="t1"),[])
+            self.assertEqual(c.calls,[("resume","b")])
+            hb=Heartbeat.new("a")
+            self.assertTrue(k1.observe_heartbeat(hb))
+            self.assertFalse(k2.observe_heartbeat(hb))  # replay via stale instance
+    def test_future_fence_heartbeat_rejected_not_poisoning(self):
+        arb=FencingArbiter(); tok=arb.issue("h")
+        k=Keeper(FakeClient(),arbiter=arb)
+        self.assertFalse(k.observe_heartbeat(
+            Heartbeat.new("a", arb.max_fence - 1)))
+        self.assertTrue(k.observe_heartbeat(Heartbeat.new("a", tok)))
+    def test_empty_tick_and_unresolved_intent_and_recovery_failclosed(self):
+        k=Keeper(FakeClient())
+        with self.assertRaises(ValueError):
+            k.execute([],api_ok=True,tick_id="")
+        with tempfile.TemporaryDirectory() as td:
+            path=str(Path(td)/"k.json")
+            class Cooling(FakeClient):
+                def get_state(self,m): return "cooldown"
+            c=Cooling(); k=Keeper(c,state_path=path)
+            k._pending_intent={"tick_id":"t-old","seq":1,
+                               "actions":[["resume","b","x"]],"at":0}; k._persist()
+            out=k.execute([KeeperDecision("resume","c","y")],api_ok=True,tick_id="t-new")
+            self.assertEqual(out,["pending_intent_unresolved:t-old"])
+            out=k.execute([KeeperDecision("resume","b","x")],api_ok=True,tick_id="t-old")
+            self.assertEqual(out,["skip_recover:resume:b:cooldown:x"])
+            self.assertNotIn(("resume","b"),c.calls)
+    def test_heartbeat_cross_boot_wall_order_and_bool_seq(self):
+        import time as _t
+        old=Heartbeat("a","boot-old",0,1.0,_t.time()-100)
+        new=Heartbeat("a","boot-new",0,1.0,_t.time())
+        self.assertTrue(heartbeat_is_fresh(old,new))
+        self.assertFalse(heartbeat_is_fresh(new,old.__class__(
+            "a","boot-old",5,2.0,_t.time()-50)))
+        bad=Heartbeat("a","boot-new",True,2.0,_t.time())
+        self.assertFalse(heartbeat_is_fresh(new,bad))
 
 if __name__=="__main__": unittest.main()

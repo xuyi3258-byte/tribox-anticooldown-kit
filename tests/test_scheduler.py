@@ -376,7 +376,12 @@ class ReviewFixTests(unittest.TestCase):
                        {"a": "suspended", "b": "suspended", "c": None}):
             d = k.plan(states=states, **base)
             self.assertNotIn(("resume", "a"), {(x.action, x.machine_id) for x in d}, states)
+        # duty down + next suspended: cover resumes NEXT only --
+        # starting duty too would wake two machines in one tick.
         d = k.plan(states={"a": "down", "b": "suspended"}, **base)
+        self.assertEqual({(x.action, x.machine_id) for x in d
+                          if x.action in ("resume", "start")}, {("resume", "b")})
+        d = k.plan(states={"a": "down", "b": "cooldown"}, **base)
         self.assertIn(("start", "a"), {(x.action, x.machine_id) for x in d})
 
     def test_post_handover_suspend_requires_duty_running(self):
@@ -428,6 +433,81 @@ class ReviewFixTests(unittest.TestCase):
         k2 = Keeper(FakeClient(), arbiter=arb)
         self.assertFalse(k2.observe_heartbeat(Heartbeat.new("b", fence_token=1)))
 
+
+
+class Round6SchedulerTests(unittest.TestCase):
+    def test_epoch_should_run_cross_process(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=str(Path(td)/"e.json")
+            e1=RefreshEpoch(state_path=path); e2=RefreshEpoch(state_path=path)
+            ep=e1.begin_shift("a")
+            self.assertTrue(e2.should_run("a",ep,"job"))
+            self.assertTrue(e1.mark_ran("a",ep,"job"))
+            self.assertFalse(e2.should_run("a",ep,"job"))
+            ep2=e1.begin_shift("b")
+            self.assertFalse(e2.should_run("a",ep,"job"))
+            self.assertTrue(e2.should_run("b",ep2,"job"))
+    def test_write_failure_does_not_tear_memory(self):
+        import scheduler as _s
+        arb=FencingArbiter(); arb.issue("h1")
+        orig=_s._atomic_write_json
+        arb2_path=None
+        with tempfile.TemporaryDirectory() as td:
+            arb2=FencingArbiter(state_path=Path(td)/"f.json"); arb2.issue("h1")
+            _s._atomic_write_json=lambda *a,**k: (_ for _ in ()).throw(OSError("disk full"))
+            try:
+                with self.assertRaises(OSError): arb2.issue("h2")
+            finally:
+                _s._atomic_write_json=orig
+            self.assertEqual(arb2.current(),(1,"h1"))
+    def test_queue_isolation_failure_fail_closed_and_oserror(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/"p.json"; path.write_text("{corrupt")
+            import scheduler as _s
+            orig=_s.os.replace
+            _s.os.replace=lambda *a,**k: (_ for _ in ()).throw(OSError("nope"))
+            try:
+                with self.assertRaises(RuntimeError): PendingQueue(path)
+            finally:
+                _s.os.replace=orig
+            self.assertEqual(path.read_text(),"{corrupt")  # evidence intact
+        # OSError on read propagates (not isolated as corruption)
+        with tempfile.TemporaryDirectory() as td:
+            path=Path(td)/"p.json"; q=PendingQueue(path); q.enqueue("a",{})
+            path.chmod(0)
+            try:
+                import os as _os
+                if _os.geteuid()==0:
+                    self.skipTest("root ignores chmod")
+                with self.assertRaises(OSError): q.pending()
+            finally:
+                path.chmod(0o600)
+    def test_load_config_strict(self):
+        import json as _json
+        base={"machines":[{"id":"a","role":"service","account":"A",
+                           "base_url":"https://a.example.org"},
+                          {"id":"b","role":"service","account":"B"}]}
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td)/"c.json"
+            for mutate in (
+                lambda d: d.update(keeper="nope"),
+                lambda d: d.update(pad_skip=[1]),
+                lambda d: d.update(shift_minutes=0),
+                lambda d: d.update(run_cap_minutes=-1),
+                lambda d: d.update(cooldown_minutes=-5),
+                lambda d: d["machines"][0].update(base_url="https://x.example.net."),
+            ):
+                import copy; d=copy.deepcopy(base); mutate(d)
+                p.write_text(_json.dumps(d))
+                with self.assertRaises(ValueError): load_config(p)
+    def test_feasibility_prewarm_jitter(self):
+        r=rotation_feasibility(3,180,120,pad_minutes=35,
+                               scheduler_max_delay_minutes=20)
+        self.assertFalse(r["feasible"])
+        self.assertTrue(any("prewarm" in p for p in r["problems"]))
+        ok=rotation_feasibility(3,180,120,pad_minutes=35,prewarm_minutes=25,
+                                scheduler_max_delay_minutes=20)
+        self.assertTrue(ok["feasible"],ok)
 
 if __name__ == "__main__":
     unittest.main()

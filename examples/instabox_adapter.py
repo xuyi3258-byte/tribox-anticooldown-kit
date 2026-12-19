@@ -130,8 +130,10 @@ def _is_placeholder(value: str) -> bool:
     # machine-a.example.com, example.org/.net -- but a real key/id
     # merely containing "example" is NOT a placeholder.
     host = urllib.parse.urlsplit(v).hostname if "://" in v else v
-    return bool(host) and (host == "example.com" or host.endswith(".example.com")
-                           or host in ("example.org", "example.net"))
+    host = (host or "").rstrip(".")
+    return bool(host) and (host in ("example.com", "example.org", "example.net")
+                           or host.endswith((".example.com", ".example.org",
+                                             ".example.net")))
 
 
 def _valid_machine_id(machine_id: Any) -> str:
@@ -145,20 +147,34 @@ def _valid_machine_id(machine_id: Any) -> str:
 
 def _retry_after_seconds(headers: Any) -> float:
     try:
-        value = headers.get("Retry-After") if headers else None
+        value = None
+        if headers:
+            value = headers.get("Retry-After")
+            if value is None and hasattr(headers, "items"):
+                for k2, v2 in headers.items():  # plain dicts may be lowercase
+                    if str(k2).lower() == "retry-after":
+                        value = v2; break
         if not value:
             return 0.0
+        import math
         try:
-            return min(max(float(value), 0.0), 30.0)
+            secs = float(value)
+            if not math.isfinite(secs):  # "nan"/"inf" must not slip through
+                return 0.0
+            return min(max(secs, 0.0), 30.0)
         except (TypeError, ValueError):
             pass
         # HTTP-date form: "Wed, 21 Oct 2015 07:28:00 GMT"
+        import datetime
         import email.utils
         when = email.utils.parsedate_to_datetime(str(value))
         if when is None:
             return 0.0
-        import datetime
+        if when.tzinfo is None:  # HTTP dates are GMT; never local time
+            when = when.replace(tzinfo=datetime.timezone.utc)
         delta = when.timestamp() - time.time()
+        if not math.isfinite(delta):
+            return 0.0
         return min(max(delta, 0.0), 30.0)
     except Exception:
         return 0.0
@@ -225,17 +241,21 @@ class InstaBoxAdapter:
         allowed_machine_ids: Optional[Any] = None,
     ) -> None:
         # Explicit arguments win (tests); otherwise environment only.
-        self._base = (api_base or _require_env("INSTABOX_API_BASE")).strip().rstrip("/")
+        # Explicit "" is a config error, not "use the env instead".
+        self._base = (api_base if api_base is not None
+                      else _require_env("INSTABOX_API_BASE")).strip().rstrip("/")
         _parts = urllib.parse.urlsplit(self._base)
         if (_parts.scheme != "https" or not _parts.hostname
                 or _parts.username or _parts.password
+                or "@" in _parts.netloc or "?" in self._base or "#" in self._base
                 or _parts.query or _parts.fragment):
             raise PlatformUnknownError(
                 "INSTABOX_API_BASE must be https://host[/path] with no "
                 "userinfo/query/fragment (fail-closed)")
         if _is_placeholder(self._base):
             raise PlatformUnknownError("api_base still contains a placeholder")
-        self._api_key = (api_key or _require_env("INSTABOX_API_KEY")).strip()
+        self._api_key = (api_key if api_key is not None
+                         else _require_env("INSTABOX_API_KEY")).strip()
         if not self._api_key:
             raise PlatformUnknownError("api_key is blank (fail-closed)")
         if _is_placeholder(self._api_key):
@@ -325,7 +345,10 @@ class InstaBoxAdapter:
                     request.add_header("Idempotency-Key", idempotency_key)
             try:
                 with self._opener(request, timeout=min(self._timeout, remaining)) as response:
-                    status = response.status
+                    status = getattr(response, "status", None)
+                    if not isinstance(status, int):
+                        raise PlatformUnknownError(
+                            "response has no integer status; state unknown")
                     retry_after = _retry_after_seconds(getattr(response, 'headers', None))
                     raw = response.read(1_000_001)
                     if isinstance(raw, bytes) and len(raw) > 1_000_000:
@@ -378,8 +401,11 @@ class InstaBoxAdapter:
                 )
             if not body.strip():
                 return None
+            def _reject_constant(token: str) -> Any:
+                raise PlatformUnknownError(
+                    f"non-standard JSON constant {token!r}; state unknown")
             try:
-                return json.loads(body)
+                return json.loads(body, parse_constant=_reject_constant)
             except json.JSONDecodeError as exc:
                 raise PlatformUnknownError(
                     f"{method} {path} returned malformed JSON; state unknown"
@@ -404,6 +430,13 @@ class InstaBoxAdapter:
         # wrapper.  Anything else is unknown -- raise, do not guess.
         node = payload
         if isinstance(node, dict):
+            # Outer id must match too: {"id":"other","data":{...}}
+            # is not evidence about this machine.
+            for id_field in ("id", "machine_id", "machineId"):
+                named = node.get(id_field)
+                if isinstance(named, str) and named and named != machine_id:
+                    raise PlatformUnknownError(
+                        f"payload is for {named!r}, not {machine_id!r}; state unknown")
             for wrapper in ("machine", "data", "result"):
                 if isinstance(node.get(wrapper), dict):
                     node = node[wrapper]
@@ -424,18 +457,37 @@ class InstaBoxAdapter:
         # mixing them up silently misreads cooldown by 1000x.
         for field in ("cooldown_until", "cooldownUntil"):
             value = node.get(field)
-            ts = None
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if value is None:
+                continue
+            import datetime
+            import math
+            if isinstance(value, bool):
+                raise PlatformUnknownError(
+                    f"invalid {field} type for {machine_id}; state unknown")
+            if isinstance(value, (int, float)):
+                if not math.isfinite(value):
+                    raise PlatformUnknownError(
+                        f"non-finite {field} for {machine_id}; state unknown")
                 ts = value / 1000.0 if value > 1e11 else float(value)
-            elif isinstance(value, str) and value.strip():
+            elif isinstance(value, str):
+                if not value.strip():
+                    continue
                 try:
-                    import datetime
-                    ts = datetime.datetime.fromisoformat(
-                        value.strip().replace("Z", "+00:00")).timestamp()
+                    dt = datetime.datetime.fromisoformat(
+                        value.strip().replace("Z", "+00:00"))
                 except ValueError:
                     raise PlatformUnknownError(
                         f"unparseable {field} for {machine_id}; state unknown")
-            if ts is not None and ts > time.time():
+                if dt.tzinfo is None:
+                    # Naive ISO would be read as host-local time;
+                    # guessing the zone misreads cooldown by hours.
+                    raise PlatformUnknownError(
+                        f"timezone-naive {field} for {machine_id}; state unknown")
+                ts = dt.timestamp()
+            else:
+                raise PlatformUnknownError(
+                    f"unexpected {field} type for {machine_id}; state unknown")
+            if ts > time.time():
                 return "cooldown"
         # desiredState=suspended with a non-running state word means
         # manually suspended (reference platform shape).
@@ -450,7 +502,11 @@ class InstaBoxAdapter:
                 f"unrecognised status {raw!r} for {machine_id}; state unknown"
             )
         state = _STATE_ALIASES[raw]
-        if state != "running" and isinstance(desired, str) and desired.strip().lower() == "suspended":
+        # Never downgrade cooldown to suspended: keeper would try to
+        # resume a cooling machine (409 at best, clock alignment at
+        # worst) or skip the emergency cover it actually needs.
+        if (state not in ("running", "cooldown") and isinstance(desired, str)
+                and desired.strip().lower() == "suspended"):
             return "suspended"
         return state
 
@@ -501,7 +557,8 @@ def _account_labels_from_env() -> set[str]:
             raise PlatformUnknownError(
                 f"account label in {name!r} must be uppercase [A-Z0-9]+ "
                 "(fail-closed)")
-        if any(k in suffix for k in ("KEY", "MACHINE", "BASE", "TOKEN")):
+        if any(k in suffix for k in ("KEY", "MACHINE", "MACHIN", "BASE",
+                                      "TOKEN", "API", "URL", "ID")):
             raise PlatformUnknownError(
                 f"unrecognised account environment variable {name!r}; "
                 "expected ACCOUNT_<LABEL>_API_KEY / _MACHINE_ID / "

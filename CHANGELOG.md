@@ -5,6 +5,29 @@
 
 ## Unreleased
 
+- 代码级审查（6 高危+7 中危+低危）+ 自发深度审计一次性修复：
+  `Keeper.plan` 同 tick 双唤醒防护（cover/prewarm 与冷启动互斥、
+  duty==next 配置保护）、keeper 跨进程 flock 内重载磁盘状态、
+  心跳 fence 必须等于 arbiter 当前令牌（未来令牌毒化防护）、
+  哨兵 8 秒探活后唤醒前复核版本/心跳新鲜度、Cache API 内部
+  快照改可缓存头、模拟孤机冷却后自恢复（N=2 极端不可用
+  3032→780 分钟、爬虫残余 2622→859，结果表已更新）；
+  RefreshEpoch.should_run 跨进程重载、arbiter/epoch/keeper/队列
+  先写盘后提交内存（防状态撕裂）、execute 崩溃恢复 Fail-Closed
+  （预期前置状态才重放、空 tick_id 拒绝、未决 intent 不覆盖、
+  循环内 fence 复核、恢复重放存储的 intent）、适配器冷却不
+  降级为 suspended + cooldown_until 严格校验（NaN/无时区/类型/
+  外层 id）、哨兵状态字段校验/stale 恢复清失败计数/冷启动期
+  不累加失败/wake 冷却返回值如实、PendingQueue 初始化加锁+
+  隔离失败 Fail-Closed、心跳跨 boot 墙钟顺序+seq 类型；
+  低危：load_config 严格校验、预热窗抖动公式、fd 泄漏、ticks
+  裁剪、适配器空串不回退 env/URL 细节/Retry-After/env 拼写、
+  哨兵限流同分钟淘汰。新增模糊/性质测试（plan 不变量 4000 例
+  随机状态：永不双唤醒、永不 suspend 值班机）。**破坏性**：
+  心跳 fence 必须等于 arbiter 当前令牌；未决 intent 期间新
+  tick 写操作被拒（须重试原 tick）；`rotation_feasibility`
+  新增预热窗抖动检查（旧参数可能新报不可行）。
+
 - Gemini + ChatGPT 合并审查一次性修复：keeper 交班后 suspend 前确认
   新值班 running、冷启动 Fail-Closed（未知/他人 running 不冷启动）、
   duty down 可 start、probe 结果上报、执行意图账本+崩溃恢复复核、

@@ -78,8 +78,10 @@ def _file_lock(path: Path):
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def load_config(path: str | Path, *, allow_placeholders: bool = False) -> dict[str, Any]:
@@ -118,11 +120,19 @@ def load_config(path: str | Path, *, allow_placeholders: bool = False) -> dict[s
         if account is not None and not (isinstance(account, str) and re.fullmatch(r"[A-Z0-9]+", account)):
             raise ValueError(f"machine {mid!r} account must be an [A-Z0-9]+ env label")
         base = m.get("base_url", "")
-        if base and not allow_placeholders and "example.com" in str(base):
-            raise ValueError(f"machine {mid!r} base_url still a placeholder")
+        if not isinstance(base, str):
+            raise ValueError(f"machine {mid!r} base_url must be a string")
+        if base and not allow_placeholders:
+            host = (re.sub(r"^https?://", "", str(base)).split("/")[0]
+                    .split("@")[-1].split(":")[0].rstrip(".").lower())
+            if host in ("example.com", "example.org", "example.net") or host.endswith(
+                    (".example.com", ".example.org", ".example.net")):
+                raise ValueError(f"machine {mid!r} base_url still a placeholder")
     if sum(1 for m in machines if m["role"] == "service") < 2:
         raise ValueError("need at least 2 service machines")
     keeper = data.get("keeper") or {}
+    if not isinstance(keeper, dict):
+        raise ValueError("config.keeper must be an object")
     if keeper.get("fail_closed", True) is not True:
         raise ValueError("keeper.fail_closed must stay true")
     out = dict(data)
@@ -142,11 +152,15 @@ def load_config(path: str | Path, *, allow_placeholders: bool = False) -> dict[s
         out["cooldown_tier_minutes"] = [float(t) for t in cd_tiers]
         # Planning scalar = worst tier, so feasibility checks are honest.
         out["cooldown_minutes"] = max(out["cooldown_tier_minutes"])
-    for key in ("shift_minutes", "idle_pause_minutes", "run_cap_minutes",
-                "cooldown_minutes", "prewarm_minutes"):
-        if key in out:
-            _finite(out[key], key)
+    for key in ("shift_minutes", "idle_pause_minutes", "run_cap_minutes"):
+        if key in out and _finite(out[key], key) <= 0:
+            raise ValueError(f"{key} must be > 0")
+    for key in ("cooldown_minutes", "prewarm_minutes"):
+        if key in out and _finite(out[key], key) < 0:
+            raise ValueError(f"{key} must be >= 0")
     pad = (data.get("pad_skip") or {})
+    if not isinstance(pad, dict):
+        raise ValueError("config.pad_skip must be an object")
     for key in ("pad_minutes", "guard_minutes"):
         if key in pad and _finite(pad[key], key) < 0:
             raise ValueError(f"pad_skip.{key} must be >= 0")
@@ -342,6 +356,12 @@ def rotation_feasibility(
         scheduler_max_delay_minutes + handover_minutes + margin_minutes
     ):
         problems.append("pad too small for keeper scheduling jitter")
+    if scheduler_max_delay_minutes > 0 and prewarm_minutes < (
+        scheduler_max_delay_minutes + handover_minutes
+    ):
+        problems.append(
+            "prewarm window too small for keeper scheduling jitter "
+            "(prewarm >= scheduler max delay + resume/handover time)")
     return {
         "feasible": not problems,
         "eff_duty_minutes": eff,
@@ -557,15 +577,17 @@ class RefreshEpoch:
                     raise ValueError("corrupt epoch state; refusing to reset")
                 self._ran.add((e, str(j)))
 
-    def _persist(self) -> None:
+    def _persist(self, epoch=None, owner=None, ran=None) -> None:
         if not self.state_path:
             return
+        epoch = self.current_epoch if epoch is None else epoch
+        ran = self._ran if ran is None else ran
         _atomic_write_json(Path(self.state_path), {
-            "current_epoch": self.current_epoch,
-            "owner": self.owner,
+            "current_epoch": epoch,
+            "owner": self.owner if owner is None else owner,
             # Only the current epoch can ever run again; older entries
             # are pruned so the set/file cannot grow without bound.
-            "ran": sorted([list(x) for x in self._ran if x[0] == self.current_epoch]),
+            "ran": sorted([list(x) for x in ran if x[0] == epoch]),
         })
 
     def _flock(self):
@@ -583,26 +605,35 @@ class RefreshEpoch:
             raise ValueError("owner must be a non-empty string")
         with self._lock, self._flock():
             self._reload_locked()
-            self.current_epoch += 1
-            self.owner = owner
-            self._ran = {x for x in self._ran if x[0] == self.current_epoch}
-            self._persist()
+            new_epoch = self.current_epoch + 1
+            new_ran = {x for x in self._ran if x[0] == new_epoch}
+            # Write first, commit memory after: a failed write must
+            # not leave memory ahead of disk (state tearing).
+            self._persist(new_epoch, owner, new_ran)
+            self.current_epoch, self.owner, self._ran = new_epoch, owner, new_ran
             return self.current_epoch
 
+    def _should_run_locked(self, machine_id: str, epoch: int, job: str) -> bool:
+        if (isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0
+                or epoch != self.current_epoch or machine_id != self.owner):
+            return False
+        return (epoch, job) not in self._ran
+
     def should_run(self, machine_id: str, epoch: int, job: str) -> bool:
-        with self._lock:
-            if (isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0
-                    or epoch != self.current_epoch or machine_id != self.owner):
-                return False
-            return (epoch, job) not in self._ran
+        # Cross-process: another keeper may have begun a shift or
+        # marked this job ran; stale memory must not re-run it.
+        with self._lock, self._flock():
+            self._reload_locked()
+            return self._should_run_locked(machine_id, epoch, job)
 
     def mark_ran(self, machine_id: str, epoch: int, job: str) -> bool:
         with self._lock, self._flock():
             self._reload_locked()
-            if not self.should_run(machine_id, epoch, job):
+            if not self._should_run_locked(machine_id, epoch, job):
                 return False
-            self._ran.add((epoch, job))
-            self._persist()
+            new_ran = set(self._ran) | {(epoch, job)}
+            self._persist(ran=new_ran)  # write before committing memory
+            self._ran = new_ran
             return True
 
 
@@ -649,21 +680,27 @@ class FencingArbiter:
             self.current_token = token
             self.current_holder = data.get("current_holder")
 
-    def _persist_locked(self) -> None:
+    def _persist_locked(self, token=None, holder=None) -> None:
         if self.state_path:
             _atomic_write_json(self.state_path, {
-                "current_token": self.current_token,
-                "current_holder": self.current_holder})
+                "current_token": self.current_token if token is None else token,
+                "current_holder": self.current_holder if holder is None else holder})
+
+    def current(self) -> tuple[int, Optional[str]]:
+        """Thread+cross-process safe (token, holder) snapshot."""
+        with self._lock, self._locked():
+            self._reload_locked()
+            return self.current_token, self.current_holder
 
     def issue(self, holder: str) -> int:
         with self._lock, self._locked():
             self._reload_locked()
             if self.current_token >= self.max_fence:
                 raise RuntimeError("fencing token space exhausted; rotate the fleet epoch manually")
-            self.current_token += 1
-            self.current_holder = holder
-            self._persist_locked()
-            return self.current_token
+            new_token = self.current_token + 1
+            self._persist_locked(new_token, holder)  # disk first
+            self.current_token, self.current_holder = new_token, holder
+            return new_token
 
     def accept(self, holder: str, token: int) -> bool:
         """True only for the current holder presenting the current token."""
@@ -682,9 +719,8 @@ class FencingArbiter:
             self._reload_locked()
             if token <= self.current_token:
                 return False
-            self.current_token = token
-            self.current_holder = holder
-            self._persist_locked()
+            self._persist_locked(token, holder)  # disk first
+            self.current_token, self.current_holder = token, holder
             return True
 
 
@@ -716,7 +752,8 @@ class PendingQueue:
         self.path = Path(path)
         self.items: list[dict[str, Any]] = []
         self.isolated_corrupt_path: Optional[Path] = None
-        self._load()
+        with self._lock, self._locked():
+            self._load()
 
     # -- persistence ---------------------------------------------------
     def _load(self) -> None:
@@ -737,13 +774,18 @@ class PendingQueue:
             )
             try:
                 os.replace(self.path, isolated)
-                self.isolated_corrupt_path = isolated
-            except OSError:
-                self.isolated_corrupt_path = None
+            except OSError as replace_exc:
+                # Fail-Closed: leaving the corrupt file in place and
+                # clearing memory would let the next enqueue silently
+                # overwrite the forensic evidence (and lose items).
+                raise RuntimeError(
+                    f"corrupt queue file {self.path} could not be isolated"
+                ) from replace_exc
+            self.isolated_corrupt_path = isolated
             self.items = []
 
-    def _save(self) -> None:
-        _atomic_write_json(self.path, self.items)
+    def _save(self, items=None) -> None:
+        _atomic_write_json(self.path, self.items if items is None else items)
 
     # -- queue operations ----------------------------------------------
     def _locked(self):
@@ -754,6 +796,19 @@ class PendingQueue:
         # under the lock prevents lost updates.  Corrupt files keep the
         # isolate-and-restart behaviour of _load.
         self._load()
+
+    def _pruned(self, items):
+        done = [i for i in items if i.get("status") == "done"]
+        if len(done) <= self.keep_done:
+            return items
+        excess = len(done) - self.keep_done
+        kept = []
+        for item in items:
+            if excess > 0 and item.get("status") == "done":
+                excess -= 1
+                continue
+            kept.append(item)
+        return kept
 
     def _prune_done_locked(self) -> None:
         # Pending items are NEVER truncated; only finished history is
@@ -775,6 +830,10 @@ class PendingQueue:
     def enqueue(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Add an item for ``target``, superseding that target's
         still-pending items only.  Returns the stored item."""
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("queue target must be a non-empty string")
+        if not isinstance(payload, dict):
+            raise ValueError("queue payload must be an object")
         with self._lock, self._locked():
             self._reload_locked()
             kept = [i for i in self.items
@@ -782,9 +841,9 @@ class PendingQueue:
             item = {"id": uuid.uuid4().hex, "target": target,
                     "payload": copy.deepcopy(payload), "status": "pending"}
             kept.append(item)
+            kept = self._pruned(kept)
+            self._save(kept)  # disk first, then commit memory
             self.items = kept
-            self._prune_done_locked()
-            self._save()
             return copy.deepcopy(item)
 
     def pending(self, target: Optional[str] = None) -> list[dict[str, Any]]:
@@ -798,11 +857,13 @@ class PendingQueue:
     def mark_done(self, item_id: str) -> bool:
         with self._lock, self._locked():
             self._reload_locked()
-            for item in self.items:
+            new_items = copy.deepcopy(self.items)
+            for item in new_items:
                 if item.get("id") == item_id and item.get("status") == "pending":
                     item["status"] = "done"
-                    self._prune_done_locked()
-                    self._save()
+                    new_items = self._pruned(new_items)
+                    self._save(new_items)  # disk first
+                    self.items = new_items
                     return True
             return False
 

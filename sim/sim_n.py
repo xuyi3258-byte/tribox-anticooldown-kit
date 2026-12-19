@@ -217,6 +217,25 @@ def simulate(n: int, crawler: bool, seed: int = SEEDS[0]) -> Result:
                 if shift_target < SHIFT_MINUTES:
                     # PAD shortened this shift to beat the run cap.
                     res.pad_triggers += 1
+            elif duty_dead and duty_m.state == "suspended":
+                # Lone survivor: cooldown/down ended, duty itself is
+                # suspended and pick_next can only return duty.
+                # Resume IT (Keeper.plan duty_suspended_cold_start);
+                # without this it stays suspended until the down
+                # machine returns -- hundreds of phantom minutes.
+                duty_m.state = "running"
+                duty_m.run_continuous = 0
+                duty_m.idle = 0
+                duty_m.serve_ready_at = t + RESUME_SERVE_DELAY
+                duty_m.suspend_at = -1
+                shift_elapsed = 0
+                shift_target = max(0, min(
+                    SHIFT_MINUTES,
+                    min(m.cap for m in machines) - PAD_MINUTES,
+                    duty_m.cap - PAD_MINUTES,
+                ))
+                if shift_target < SHIFT_MINUTES:
+                    res.pad_triggers += 1
             elif duty_dead:
                 # Nobody available to take over: stay "duty" on paper,
                 # service is down until someone leaves cooldown/down.
