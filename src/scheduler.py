@@ -22,8 +22,11 @@ Core ideas
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import fcntl
+import math
+import re
 import json
 import os
 import threading
@@ -34,6 +37,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
 __all__ = [
+    "load_config",
     "phase_offsets",
     "generate_rotation",
     "generate_pool_rotation",
@@ -50,6 +54,111 @@ __all__ = [
 
 
 # ---------------------------------------------------------------------------
+# Validation helpers / unified config
+# ---------------------------------------------------------------------------
+
+def _finite(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number")
+    return float(value)
+
+
+def _pos_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path):
+    """Cross-process POSIX flock on a sibling lockfile."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def load_config(path: str | Path, *, allow_placeholders: bool = False) -> dict[str, Any]:
+    """Load and validate the single config source (config.json).
+
+    This is the ONE place machine/role/account and timing parameters
+    are declared.  Derive the adapter's machine->account mapping and
+    the sentinel's MACHINES table from the returned dict instead of
+    hand-syncing three copies.  Secrets never live here (env only);
+    ``keeper.fail_closed`` must stay true.  ``run_cap_tiers`` is the
+    continuous-run cap ladder (120->240->480); ``cooldown_minutes``
+    is the planning cooldown scalar, optionally refined by
+    ``cooldown_tier_minutes`` when the platform escalates cooldowns.
+    The legacy key ``cooldown_tiers`` is accepted as an alias for
+    ``run_cap_tiers`` (it always meant the cap ladder).
+    """
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("config must be a JSON object")
+    machines = data.get("machines")
+    if not isinstance(machines, list) or len(machines) < 2:
+        raise ValueError("config.machines must list at least 2 machines")
+    seen: set[str] = set()
+    for m in machines:
+        if not isinstance(m, dict):
+            raise ValueError("each machine must be an object")
+        mid, role = m.get("id"), m.get("role")
+        if not isinstance(mid, str) or not mid.strip() or mid != mid.strip():
+            raise ValueError("machine id must be a non-empty trimmed string")
+        if mid in seen:
+            raise ValueError(f"duplicate machine id {mid!r}")
+        seen.add(mid)
+        if role not in ("service", "coordinator"):
+            raise ValueError(f"machine {mid!r} role must be service/coordinator")
+        account = m.get("account")
+        if account is not None and not (isinstance(account, str) and re.fullmatch(r"[A-Z0-9]+", account)):
+            raise ValueError(f"machine {mid!r} account must be an [A-Z0-9]+ env label")
+        base = m.get("base_url", "")
+        if base and not allow_placeholders and "example.com" in str(base):
+            raise ValueError(f"machine {mid!r} base_url still a placeholder")
+    if sum(1 for m in machines if m["role"] == "service") < 2:
+        raise ValueError("need at least 2 service machines")
+    keeper = data.get("keeper") or {}
+    if keeper.get("fail_closed", True) is not True:
+        raise ValueError("keeper.fail_closed must stay true")
+    out = dict(data)
+    tiers = data.get("run_cap_tiers", data.get("cooldown_tiers"))
+    if tiers is not None:
+        if (not isinstance(tiers, list) or not tiers
+                or any(_finite(t, "run_cap_tiers") <= 0 for t in tiers)
+                or tiers != sorted(tiers)):
+            raise ValueError("run_cap_tiers must be a non-empty ascending list")
+        out["run_cap_tiers"] = [float(t) for t in tiers]
+        out.pop("cooldown_tiers", None)
+    cd_tiers = data.get("cooldown_tier_minutes")
+    if cd_tiers is not None:
+        if (not isinstance(cd_tiers, list) or not cd_tiers
+                or any(_finite(t, "cooldown_tier_minutes") < 0 for t in cd_tiers)):
+            raise ValueError("cooldown_tier_minutes must be a non-empty list >= 0")
+        out["cooldown_tier_minutes"] = [float(t) for t in cd_tiers]
+        # Planning scalar = worst tier, so feasibility checks are honest.
+        out["cooldown_minutes"] = max(out["cooldown_tier_minutes"])
+    for key in ("shift_minutes", "idle_pause_minutes", "run_cap_minutes",
+                "cooldown_minutes", "prewarm_minutes"):
+        if key in out:
+            _finite(out[key], key)
+    pad = (data.get("pad_skip") or {})
+    for key in ("pad_minutes", "guard_minutes"):
+        if key in pad and _finite(pad[key], key) < 0:
+            raise ValueError(f"pad_skip.{key} must be >= 0")
+    out["machine_to_account"] = {
+        m["id"]: m["account"] for m in machines if m.get("account")}
+    out["sentinel_machines"] = [
+        {"id": m["id"], "account": m.get("account"), "role": m["role"],
+         "baseUrl": m.get("base_url", "")} for m in machines]
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Rotation / phase
 # ---------------------------------------------------------------------------
 
@@ -63,16 +172,19 @@ def _check_ids(machine_ids: Sequence[str]) -> list[str]:
 
 
 def phase_offsets(machine_ids: Sequence[str], shift_minutes: float) -> dict[str, float]:
-    """Per-machine phase offset: ``index * shift_minutes / N``.
+    """Duty-start phase offset per machine: ``index * shift_minutes``.
 
-    Spreading phases evenly over one shift is what keeps continuous-run
-    clocks (and therefore cooldown instants) from aligning.
+    Machine i starts its duty shift this many minutes into the
+    N * shift cycle, so duty windows (and run clocks) are staggered
+    by one full effective shift -- matching generate_rotation's
+    start times and the README gantt.  (An earlier shift/N
+    definition was metadata inconsistent with the rotation table.)
     """
     ids = _check_ids(machine_ids)
-    if shift_minutes <= 0:
+    shift = _finite(shift_minutes, "shift_minutes")
+    if shift <= 0:
         raise ValueError("shift_minutes must be positive")
-    step = shift_minutes / len(ids)
-    return {mid: i * step for i, mid in enumerate(ids)}
+    return {mid: i * shift for i, mid in enumerate(ids)}
 
 
 def generate_rotation(
@@ -87,10 +199,11 @@ def generate_rotation(
     ``[start, end)`` window in minutes relative to an arbitrary origin.
     """
     ids = _check_ids(machine_ids)
+    shift_minutes = _finite(shift_minutes, "shift_minutes")
+    start_offset_minutes = _finite(start_offset_minutes, "start_offset_minutes")
     if shift_minutes <= 0:
         raise ValueError("shift_minutes must be positive")
-    if rounds < 1:
-        raise ValueError("rounds must be >= 1")
+    rounds = _pos_int(rounds, "rounds")
     offsets = phase_offsets(ids, shift_minutes)
     table: list[dict[str, Any]] = []
     index = 0
@@ -131,6 +244,7 @@ def generate_pool_rotation(
     ids = _check_ids(machine_ids)
     if len(ids) < 4:
         raise ValueError("pool rotation is for >= 4 machines; use generate_rotation below that")
+    standby_count = _pos_int(standby_count, "standby_count")
     if not 1 <= standby_count <= len(ids) - 2:
         raise ValueError("standby_count must leave at least one machine fully resting")
     base = generate_rotation(ids, shift_minutes, rounds=rounds)
@@ -159,6 +273,9 @@ def eff_duty_minutes(
     ``120 - pad``; once the cap rises above ``shift + pad`` the full
     shift is usable.
     """
+    shift_minutes = _finite(shift_minutes, "shift_minutes")
+    run_cap_minutes = _finite(run_cap_minutes, "run_cap_minutes")
+    pad_minutes = _finite(pad_minutes, "pad_minutes")
     if shift_minutes <= 0 or run_cap_minutes <= 0:
         raise ValueError("shift and run cap must be positive")
     if pad_minutes < 0:
@@ -199,10 +316,17 @@ def rotation_feasibility(
     caps differ (one machine tiered up after a cooldown), scheduling
     each machine by its own cap makes phases drift until they align.
     """
+    machine_count = _pos_int(machine_count, "machine_count")
     if machine_count < 2:
         raise ValueError("need at least 2 machines")
-    if idle_pause_minutes < 0 or prewarm_minutes < 0 or cooldown_minutes < 0:
-        raise ValueError("idle/prewarm/cooldown must be >= 0")
+    for _name, _val in (("idle_pause_minutes", idle_pause_minutes),
+                        ("prewarm_minutes", prewarm_minutes),
+                        ("cooldown_minutes", cooldown_minutes),
+                        ("margin_minutes", margin_minutes),
+                        ("scheduler_max_delay_minutes", scheduler_max_delay_minutes),
+                        ("handover_minutes", handover_minutes)):
+        if _finite(_val, _name) < 0:
+            raise ValueError(f"{_name} must be >= 0")
     eff = eff_duty_minutes(shift_minutes, run_cap_minutes, pad_minutes)
     rest_window = (machine_count - 1) * eff - prewarm_minutes
     problems: list[str] = []
@@ -234,7 +358,9 @@ def safe_window_minutes(shift_minutes: float, pad_minutes: float = 45.0) -> floa
     45-minute guard on each side leaves only 90 safe minutes, which
     conflicts with hourly jobs -- hence refresh delegation below.
     """
-    return max(0.0, float(shift_minutes) - 2.0 * float(pad_minutes))
+    if _finite(pad_minutes, "pad_minutes") < 0:
+        raise ValueError("pad_minutes must be >= 0")
+    return max(0.0, _finite(shift_minutes, "shift_minutes") - 2.0 * float(pad_minutes))
 
 
 def coordinator_deploy_window(
@@ -261,7 +387,13 @@ def coordinator_deploy_window(
     """
     if not api_ok:
         return False
-    if coordinator_state not in ("running", "suspended"):
+    try:
+        minutes_into_shift = _finite(minutes_into_shift, "minutes_into_shift")
+        eff_duty = _finite(eff_duty, "eff_duty")
+        guard_minutes = _finite(guard_minutes, "guard_minutes")
+    except ValueError:
+        return False
+    if guard_minutes < 0 or coordinator_state not in ("running", "suspended"):
         return False
     if eff_duty <= 2.0 * guard_minutes:
         return False
@@ -279,6 +411,9 @@ def should_pad_handover(
     minute zero": clamp the threshold at 0 so the result is still
     monotone in run_minutes instead of trivially true for negatives.
     """
+    run_minutes = _finite(run_minutes, "run_minutes")
+    pad_minutes = _finite(pad_minutes, "pad_minutes")
+    run_cap_minutes = _finite(run_cap_minutes, "run_cap_minutes")
     if pad_minutes < 0 or run_cap_minutes <= 0:
         # A negative pad pushes the threshold past the cap itself --
         # the exact collision this function exists to prevent.
@@ -318,6 +453,12 @@ def may_touch(
     if not api_ok:
         return False
     if state != "running":
+        return False
+    for _v in (minutes_into_shift, eff_duty, minutes_until_own_shift, prewarm_minutes):
+        if _v is not None and (isinstance(_v, bool) or not isinstance(_v, (int, float))
+                               or not math.isfinite(_v)):
+            return False
+    if prewarm_minutes < 0:
         return False
     if is_duty:
         if minutes_into_shift is None or eff_duty is None:
@@ -360,6 +501,7 @@ def refresh_plan(service_count: int) -> dict[str, Any]:
     window.  N>=3 can afford a coordinator machine that runs refreshes
     inside the duty machine's safe window.
     """
+    service_count = _pos_int(service_count, "service_count")
     if service_count < 2:
         raise ValueError("need at least 2 service machines")
     if service_count == 2:
@@ -400,11 +542,20 @@ class RefreshEpoch:
         # Restart must not re-run a refresh: restore epoch/owner/ran-set
         # when a state path is configured.  Corrupt state raises instead
         # of silently resetting to epoch 0 (which would double-run).
+        if isinstance(self.current_epoch, bool) or not isinstance(self.current_epoch, int) or self.current_epoch < 0:
+            raise ValueError("current_epoch must be a non-negative integer")
         if self.state_path and Path(self.state_path).exists():
             data = json.loads(Path(self.state_path).read_text(encoding="utf-8"))
-            self.current_epoch = int(data["current_epoch"])
+            epoch = data["current_epoch"]
+            if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+                raise ValueError("corrupt epoch state; refusing to reset")
+            self.current_epoch = epoch
             self.owner = data.get("owner")
-            self._ran = {(int(e), str(j)) for e, j in data.get("ran", [])}
+            self._ran = set()
+            for e, j in data.get("ran", []):
+                if isinstance(e, bool) or not isinstance(e, int) or e < 0:
+                    raise ValueError("corrupt epoch state; refusing to reset")
+                self._ran.add((e, str(j)))
 
     def _persist(self) -> None:
         if not self.state_path:
@@ -417,8 +568,21 @@ class RefreshEpoch:
             "ran": sorted([list(x) for x in self._ran if x[0] == self.current_epoch]),
         })
 
+    def _flock(self):
+        return _file_lock(Path(self.state_path)) if self.state_path else contextlib.nullcontext()
+
+    def _reload_locked(self) -> None:
+        if self.state_path and Path(self.state_path).exists():
+            fresh = RefreshEpoch(state_path=self.state_path)
+            if fresh.current_epoch >= self.current_epoch:
+                self.current_epoch, self.owner, self._ran = (
+                    fresh.current_epoch, fresh.owner, fresh._ran)
+
     def begin_shift(self, owner: str) -> int:
-        with self._lock:
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError("owner must be a non-empty string")
+        with self._lock, self._flock():
+            self._reload_locked()
             self.current_epoch += 1
             self.owner = owner
             self._ran = {x for x in self._ran if x[0] == self.current_epoch}
@@ -426,12 +590,15 @@ class RefreshEpoch:
             return self.current_epoch
 
     def should_run(self, machine_id: str, epoch: int, job: str) -> bool:
-        if isinstance(epoch, bool) or epoch != self.current_epoch or machine_id != self.owner:
-            return False
-        return (epoch, job) not in self._ran
+        with self._lock:
+            if (isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0
+                    or epoch != self.current_epoch or machine_id != self.owner):
+                return False
+            return (epoch, job) not in self._ran
 
     def mark_ran(self, machine_id: str, epoch: int, job: str) -> bool:
-        with self._lock:
+        with self._lock, self._flock():
+            self._reload_locked()
             if not self.should_run(machine_id, epoch, job):
                 return False
             self._ran.add((epoch, job))
@@ -454,8 +621,8 @@ class FencingArbiter:
 
     def __init__(self, max_fence: int = 1_000_000_000,
                  state_path: str | Path | None = None) -> None:
-        if isinstance(max_fence, bool) or max_fence < 1:
-            raise ValueError("max_fence must be positive")
+        if isinstance(max_fence, bool) or not isinstance(max_fence, int) or max_fence < 1:
+            raise ValueError("max_fence must be a positive integer")
         self.max_fence = max_fence
         self.current_token = 0
         self.current_holder: Optional[str] = None
@@ -469,19 +636,7 @@ class FencingArbiter:
                 self._reload_locked()
 
     def _locked(self):
-        # Cross-process lock via a sibling lockfile (POSIX flock).
-        import contextlib
-        @contextlib.contextmanager
-        def cm():
-            if not self.state_path:
-                yield; return
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(self.state_path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX); yield
-            finally:
-                fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
-        return cm()
+        return _file_lock(self.state_path) if self.state_path else contextlib.nullcontext()
 
     def _reload_locked(self) -> None:
         if not self.state_path or not self.state_path.exists():
@@ -521,7 +676,7 @@ class FencingArbiter:
     def observe(self, holder: str, token: int) -> bool:
         """Adopt a strictly newer token seen from a peer; reject stale
         or out-of-range tokens without changing state."""
-        if isinstance(token, bool) or not isinstance(token, int) or token > self.max_fence:
+        if isinstance(token, bool) or not isinstance(token, int) or token < 1 or token > self.max_fence:
             return False
         with self._lock, self._locked():
             self._reload_locked()
@@ -554,7 +709,9 @@ class PendingQueue:
     """
 
     def __init__(self, path: str | Path, keep_done: int = 100) -> None:
-        self.keep_done = max(0, keep_done)
+        if isinstance(keep_done, bool) or not isinstance(keep_done, int) or keep_done < 0:
+            raise ValueError("keep_done must be a non-negative integer")
+        self.keep_done = keep_done
         self._lock = threading.RLock()
         self.path = Path(path)
         self.items: list[dict[str, Any]] = []
@@ -564,13 +721,17 @@ class PendingQueue:
     # -- persistence ---------------------------------------------------
     def _load(self) -> None:
         if not self.path.exists():
+            self.items = []  # missing file = empty queue, no ghost items
             return
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
                 raise ValueError("queue file is not a list of objects")
             self.items = data
-        except (ValueError, UnicodeDecodeError, OSError):
+        except (ValueError, UnicodeDecodeError):
+            # Only genuine corruption is isolated.  OSError (permission,
+            # transient IO) propagates fail-closed instead of
+            # quarantining a healthy queue and losing deployments.
             isolated = self.path.with_name(
                 f"{self.path.name}.corrupt.{uuid.uuid4().hex[:12]}"
             )
@@ -582,44 +743,11 @@ class PendingQueue:
             self.items = []
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(self.items, ensure_ascii=False, indent=2)
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(self.path.parent),
-            prefix=f".{self.path.name}.",
-            suffix=f".{uuid.uuid4().hex}.tmp",
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_name, self.path)
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
-        # fsync the directory so the rename itself is durable.
-        dir_fd = os.open(str(self.path.parent), os.O_DIRECTORY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        _atomic_write_json(self.path, self.items)
 
     # -- queue operations ----------------------------------------------
     def _locked(self):
-        import contextlib
-        @contextlib.contextmanager
-        def cm():
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(self.path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX); yield
-            finally:
-                fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
-        return cm()
+        return _file_lock(self.path)
 
     def _reload_locked(self) -> None:
         # Another process may have enqueued since we loaded; reloading
@@ -679,4 +807,6 @@ class PendingQueue:
             return False
 
     def __len__(self) -> int:
-        return len(self.items)
+        with self._lock, self._locked():
+            self._reload_locked()
+            return len(self.items)

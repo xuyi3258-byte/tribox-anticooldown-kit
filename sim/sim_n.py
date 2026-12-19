@@ -100,7 +100,8 @@ def simulate(n: int, crawler: bool, seed: int = SEEDS[0]) -> Result:
     duty = 0
     machines[duty].state = "running"
     shift_elapsed = 0
-    shift_target = min(SHIFT_MINUTES, machines[duty].cap - PAD_MINUTES)
+    shift_target = min(SHIFT_MINUTES,
+                       min(m.cap for m in machines) - PAD_MINUTES)
     if shift_target < SHIFT_MINUTES:
         res.pad_triggers += 1
     prev_cooldown_count = 0
@@ -114,11 +115,19 @@ def simulate(n: int, crawler: bool, seed: int = SEEDS[0]) -> Result:
     crawler_target = 1 % n  # one leaked resting-machine link
 
     def pick_next(after: int, t: int) -> int | None:
-        for k in range(1, n + 1):
-            cand = machines[(after + k) % n]
-            if cand.state in ("suspended", "running"):
-                return cand.idx
-        return None
+        # Prefer a suspended machine (clean run clock); among running
+        # candidates avoid one already near its cap when an
+        # alternative exists, else the new duty cools down at once.
+        cands = [machines[(after + k) % n] for k in range(1, n + 1)]
+        suspended = [c for c in cands if c.state == "suspended"]
+        if suspended:
+            return min(suspended, key=lambda c: c.run_continuous).idx
+        running = [c for c in cands if c.state == "running"]
+        if not running:
+            return None
+        roomy = [c for c in running if c.cap - c.run_continuous > PAD_MINUTES + PREWARM_MINUTES]
+        pool = roomy or running
+        return min(pool, key=lambda c: c.run_continuous).idx
 
     for t in range(res.total_minutes):
         api_ok = not api_down(t, api_offset)
@@ -128,6 +137,7 @@ def simulate(n: int, crawler: bool, seed: int = SEEDS[0]) -> Result:
             m = machines[down_machine]
             m.state = "down"
             m.down_until = down_end
+            m.suspend_at = -1
         for m in machines:
             if m.state == "down" and t >= m.down_until:
                 m.state = "suspended"
@@ -149,10 +159,21 @@ def simulate(n: int, crawler: bool, seed: int = SEEDS[0]) -> Result:
                 m.idle = 0
                 m.suspend_at = -1  # external traffic defeats the suspend plan
 
+        # --- cooldown expiry at minute start (exact 60 minutes) ----
+        for m in machines:
+            if m.state == "cooldown" and t >= m.cooldown_until:
+                m.state = "suspended"
+                m.run_continuous = 0
+                m.idle = 0
+                m.suspend_at = -1
+                m.tier = min(m.tier + 1, len(CAP_LADDER) - 1)  # tier-up
+
         # --- scheduled post-handover suspend (keeper action) --------
+        # <= t, not == t: a suspend missed during an API outage must
+        # still fire when the API returns, not be silently dropped.
         if api_ok:
             for m in machines:
-                if m.suspend_at == t and m.idx != duty and m.state == "running":
+                if 0 <= m.suspend_at <= t and m.idx != duty and m.state == "running":
                     m.state = "suspended"
                     m.run_continuous = 0
                     m.idle = 0
@@ -181,10 +202,18 @@ def simulate(n: int, crawler: bool, seed: int = SEEDS[0]) -> Result:
                 duty_m.suspend_at = -1
                 if old.state == "running" and old.idx != duty:
                     old.suspend_at = t + PREWARM_MINUTES
+                else:
+                    old.suspend_at = -1
                 shift_elapsed = 0
-                shift_target = max(
-                    45, min(SHIFT_MINUTES, duty_m.cap - duty_m.run_continuous - PAD_MINUTES)
-                )
+                # Global lowest cap (phase must not drift per-machine),
+                # and no 45-minute floor: a duty already near its cap
+                # hands over immediately instead of being forced to
+                # run into cooldown.
+                shift_target = max(0, min(
+                    SHIFT_MINUTES,
+                    min(m.cap for m in machines) - PAD_MINUTES,
+                    duty_m.cap - duty_m.run_continuous - PAD_MINUTES,
+                ))
                 if shift_target < SHIFT_MINUTES:
                     # PAD shortened this shift to beat the run cap.
                     res.pad_triggers += 1
@@ -201,11 +230,6 @@ def simulate(n: int, crawler: bool, seed: int = SEEDS[0]) -> Result:
             res.unavailable_minutes += 1
 
         for m in machines:
-            if m.state == "cooldown" and t >= m.cooldown_until:
-                m.state = "suspended"
-                m.run_continuous = 0
-                m.idle = 0
-                m.tier = min(m.tier + 1, len(CAP_LADDER) - 1)  # tier-up
             if m.state != "running":
                 continue
             m.run_continuous += 1
@@ -217,10 +241,13 @@ def simulate(n: int, crawler: bool, seed: int = SEEDS[0]) -> Result:
                     m.state = "suspended"
                     m.run_continuous = 0
                     m.idle = 0
+                    m.suspend_at = -1
                     continue
             if m.run_continuous >= m.cap:
                 m.state = "cooldown"
-                m.cooldown_until = t + COOLDOWN_MINUTES
+                # Expires at start of minute t+COOLDOWN+1: exactly
+                # COOLDOWN unavailable minutes (t+1 .. t+COOLDOWN).
+                m.cooldown_until = t + COOLDOWN_MINUTES + 1
                 m.suspend_at = -1
 
         shift_elapsed += 1
@@ -286,8 +313,8 @@ def render(results: list[Result]) -> str:
         "- 2 台档可用性明显低一档：单机 down 12 小时期间只剩孤机，孤机每跑满上限就冷却"
         "60 分钟，无人接班。这是物理极限，不是调度 bug。且 2 台安全窗最紧"
         "（班长 180 分钟、两侧各避让 45 分钟只剩中间 90 分钟）。",
-        "- 爬虫残余下只有 2 台出现全冷却；3 台及以上从未全冷却（5 台有少量双冷却，"
-        "但始终有机器能接班）。3 台是推荐档；4/5 台与 3 台的可用性差异在本模型里"
+        "- 爬虫残余下只有 2 台出现全冷却；3 台出现 1 次双冷却但从未全冷却，"
+        "4/5 台双冷却为 0。3 台是推荐档；4/5 台与 3 台的可用性差异在本模型里"
         "属于故障相位噪声量级，收益递减、运维面变大。",
         "- PAD 触发很多是预期行为：成功避开冷却就不会升档，上限停在 120 分钟，"
         "班次长期被 PAD 压短到 105 分钟。本工具包不故意触发冷却去换升档——"

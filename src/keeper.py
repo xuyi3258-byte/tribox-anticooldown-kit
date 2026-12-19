@@ -26,7 +26,9 @@ first, and shadow-run before trusting it with real machines.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sys
 import threading
 import time
 import uuid
@@ -34,7 +36,11 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Optional, Protocol
 
-from scheduler import FencingArbiter, _atomic_write_json, may_touch  # run from src/
+try:  # package import (src.keeper) or flat layout (core bundle)
+    from .scheduler import FencingArbiter, _atomic_write_json, _file_lock, may_touch
+except ImportError:  # run from src/ or flat: scheduler sits beside keeper
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from scheduler import FencingArbiter, _atomic_write_json, _file_lock, may_touch
 
 
 class PlatformClient(Protocol):
@@ -108,19 +114,28 @@ def heartbeat_is_fresh(
     *,
     now_wall: Optional[float] = None,
     max_age_seconds: float = 180.0,
+    clock_skew_seconds: float = 5.0,
+    retired_boot_ids: frozenset = frozenset(),
 ) -> bool:
     now = time.time() if now_wall is None else now_wall
-    if not (0.0 <= now - current.wall_ts <= max_age_seconds):
+    # Small clock skew is normal; a heartbeat a few seconds "from the
+    # future" is not a replay.  Beyond the tolerance it is rejected.
+    if not (-clock_skew_seconds <= now - current.wall_ts <= max_age_seconds):
         return False
+    if current.boot_id in retired_boot_ids:
+        return False  # replay from a boot already superseded by a reboot
     if previous is None:
         return True
     if current.boot_id != previous.boot_id:
         # Reboot: acceptable only if the new heartbeat itself is fresh
         # (checked above); sequence comparison across boots is invalid.
+        # The old boot is retired by Keeper.observe_heartbeat so its
+        # packets can never be replayed afterwards.
         return True
     return (
         current.seq > previous.seq
         and current.monotonic_ts > previous.monotonic_ts
+        and current.wall_ts >= previous.wall_ts - clock_skew_seconds
     )
 
 
@@ -153,7 +168,14 @@ class Keeper:
     arbiter: Optional[FencingArbiter] = None
     fence_token: Optional[int] = None
     _last_heartbeat: dict[str, Heartbeat] = field(default_factory=dict)
-    _executed_ticks: list[str] = field(default_factory=list)
+    # tick_id -> executed-at wall time; pruned by age (7 days) and a
+    # hard cap, so an ancient tick id cannot silently become
+    # re-executable while the ledger stays bounded.  Tick ids should
+    # still embed a date/sequence (see execute docstring).
+    _executed_ticks: dict[str, float] = field(default_factory=dict)
+    _tick_seq: int = 0
+    _pending_intent: Optional[dict] = None
+    _retired_boots: dict[str, list[str]] = field(default_factory=dict)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def __post_init__(self) -> None:
@@ -161,15 +183,35 @@ class Keeper:
             data = json.loads(Path(self.state_path).read_text(encoding="utf-8"))
             for mid, hb in data.get("heartbeats", {}).items():
                 self._last_heartbeat[mid] = Heartbeat(**hb)
-            self._executed_ticks = [str(x) for x in data.get("executed_ticks", [])][-200:]
+            raw_ticks = data.get("executed_ticks", {})
+            if isinstance(raw_ticks, list):  # legacy format
+                now = time.time()
+                raw_ticks = {str(x): now for x in raw_ticks}
+            self._executed_ticks = {str(k): float(v) for k, v in raw_ticks.items()}
+            self._tick_seq = int(data.get("tick_seq", 0))
+            self._pending_intent = data.get("pending_intent")
+            self._retired_boots = {str(k): [str(b) for b in v]
+                                    for k, v in data.get("retired_boots", {}).items()}
 
     def _persist(self) -> None:
         if not self.state_path:
             return
+        cutoff = time.time() - 7 * 24 * 3600
+        self._executed_ticks = {
+            k: v for k, v in self._executed_ticks.items() if v >= cutoff}
+        if len(self._executed_ticks) > 1000:
+            keep = sorted(self._executed_ticks.items(), key=lambda kv: kv[1])[-1000:]
+            self._executed_ticks = dict(keep)
         _atomic_write_json(Path(self.state_path), {
             "heartbeats": {m: vars(h) for m, h in self._last_heartbeat.items()},
-            "executed_ticks": self._executed_ticks[-200:],
+            "executed_ticks": self._executed_ticks,
+            "tick_seq": self._tick_seq,
+            "pending_intent": self._pending_intent,
+            "retired_boots": self._retired_boots,
         })
+
+    def _flock(self):
+        return _file_lock(Path(self.state_path)) if self.state_path else contextlib.nullcontext()
 
     def plan(
         self,
@@ -229,9 +271,26 @@ class Keeper:
         # prewarm window (e.g. API outage) leaves every machine
         # suspended and plan() returns "none" forever.
         next_state = states.get(next_duty_id) if next_duty_id else None
-        if duty_state == "suspended" and next_state != "running":
+        # Fail-Closed cold start: ONLY when the next duty is known
+        # non-running (or absent) AND no other machine is running
+        # AND no state is unknown.  An unknown next/other state must
+        # not be read as "nobody is serving".
+        others_known_idle = all(
+            st in ("suspended", "cooldown", "down")
+            for mid, st in states.items() if mid != duty_id)
+        if (duty_state == "suspended" and others_known_idle
+                and (next_duty_id is None
+                     or next_state in ("suspended", "cooldown", "down"))):
             decisions.append(
                 KeeperDecision("resume", duty_id, "duty_suspended_cold_start")
+            )
+        # Duty known down and nobody running/unknown: start the duty
+        # machine itself (provider "start" for a stopped machine).
+        if (duty_state == "down" and others_known_idle
+                and (next_duty_id is None
+                     or next_state in ("suspended", "cooldown", "down"))):
+            decisions.append(
+                KeeperDecision("start", duty_id, "duty_down_cold_start")
             )
 
         # Late prewarm: handover time already passed (window missed
@@ -263,9 +322,17 @@ class Keeper:
             and minutes_until_handover > self.prewarm_minutes
             and states.get(prev_duty_id) == "running"
         ):
-            decisions.append(
-                KeeperDecision("suspend", prev_duty_id, "post_handover_suspend")
-            )
+            if duty_state == "running":
+                decisions.append(
+                    KeeperDecision("suspend", prev_duty_id, "post_handover_suspend")
+                )
+            else:
+                # Never suspend the outgoing machine before the new
+                # duty is confirmed running: that can leave ZERO
+                # machines serving.  Surface it instead of acting.
+                decisions.append(KeeperDecision(
+                    "none", prev_duty_id,
+                    "post_handover_suspend_skipped_duty_not_running"))
 
         # Deliberately absent: probing, resuming or suspending resting
         # machines.  Resting machines are left alone to idle-pause.
@@ -300,43 +367,66 @@ class Keeper:
         done: list[str] = []
         if not api_ok:
             return done
-        with self._lock:
+        with self._lock, self._flock():
             if self.arbiter is not None:
                 if self.fence_token is None or not self.arbiter.accept(
                         self.holder_id, self.fence_token):
                     return done  # stale coordinator: touch nothing
             if tick_id is not None and tick_id in self._executed_ticks:
                 return done
-            # dedupe again at execution (callers may hand-build lists)
             seen: set[tuple[str, Optional[str]]] = set()
             uniq = []
             for d in decisions:
                 if (d.action, d.machine_id) not in seen:
                     seen.add((d.action, d.machine_id)); uniq.append(d)
+            # Crash-atomicity: persist intent BEFORE any platform
+            # call.  If we crash after the provider applied an action
+            # but before the ledger write, the next run with the same
+            # tick_id sees the intent and re-checks live state per
+            # action (already-running resume / already-suspended
+            # suspend are skipped), instead of blindly re-applying.
+            recovering = bool(tick_id and self._pending_intent
+                              and self._pending_intent.get("tick_id") == tick_id)
+            if tick_id is not None and not recovering:
+                self._tick_seq += 1
+                self._pending_intent = {
+                    "tick_id": tick_id, "seq": self._tick_seq,
+                    "actions": [[d.action, d.machine_id, d.reason] for d in uniq],
+                    "at": time.time()}
+                self._persist()
             for d in uniq:
                 if d.machine_id is None or d.action == "none":
                     continue
                 try:
+                    if d.action == "probe":
+                        state = self.client.get_state(d.machine_id)
+                        if state not in ("running", "suspended", "cooldown", "down"):
+                            done.append(f"error:probe:{d.machine_id}:{d.reason}")
+                        else:
+                            done.append(f"probe:{d.machine_id}:{state}:{d.reason}")
+                        continue
+                    if recovering:
+                        # Confirm outcome before re-applying anything.
+                        live = self.client.get_state(d.machine_id)
+                        if (d.action in ("resume", "start") and live == "running") or \
+                           (d.action == "suspend" and live == "suspended"):
+                            done.append(f"already:{d.action}:{d.machine_id}:{d.reason}")
+                            continue
                     if d.action == "resume":
                         self.client.resume(d.machine_id)
                     elif d.action == "suspend":
                         self.client.suspend(d.machine_id)
-                    elif d.action == "probe":
-                        self.client.get_state(d.machine_id)
-                    else:  # pragma: no cover - defensive
+                    elif d.action == "start":
+                        self.client.start(d.machine_id)
+                    else:
                         continue
                 except Exception:
-                    # One failing provider call must not abort the
-                    # rest of the tick or lose the tick ledger (which
-                    # would re-apply earlier actions on retry).  The
-                    # failed action is reported, not hidden; the next
-                    # tick's plan re-decides it from observed state.
                     done.append(f"error:{d.action}:{d.machine_id}:{d.reason}")
                     continue
                 done.append(f"{d.action}:{d.machine_id}:{d.reason}")
             if tick_id is not None:
-                self._executed_ticks.append(tick_id)
-                self._executed_ticks = self._executed_ticks[-200:]
+                self._executed_ticks[tick_id] = time.time()
+                self._pending_intent = None
                 self._persist()
         return done
 
@@ -349,14 +439,22 @@ class Keeper:
                 or not isinstance(hb.fence_token, int)
                 or not 0 <= hb.fence_token <= max_fence):
             return False
-        with self._lock:
+        if self.arbiter is not None and hb.fence_token < self.arbiter.current_token:
+            return False  # older term than the arbiter's current token
+        with self._lock, self._flock():
             prev = self._last_heartbeat.get(hb.machine_id)
             # A heartbeat carrying an older fence than one already seen
             # from this machine is a stale coordinator replay.
             if prev is not None and hb.fence_token < prev.fence_token:
                 return False
-            fresh = heartbeat_is_fresh(prev, hb)
+            retired = frozenset(self._retired_boots.get(hb.machine_id, []))
+            fresh = heartbeat_is_fresh(prev, hb, retired_boot_ids=retired)
             if fresh:
+                if prev is not None and prev.boot_id != hb.boot_id:
+                    boots = self._retired_boots.setdefault(hb.machine_id, [])
+                    if prev.boot_id not in boots:
+                        boots.append(prev.boot_id)
+                    self._retired_boots[hb.machine_id] = boots[-16:]
                 self._last_heartbeat[hb.machine_id] = hb
                 self._persist()
             return fresh

@@ -73,6 +73,8 @@ Fail-Closed contract (the whole point of this kit):
 
 from __future__ import annotations
 
+import concurrent.futures
+import http.client
 import json
 import os
 import re
@@ -121,7 +123,24 @@ _PLACEHOLDER_VALUES = frozenset({
 
 
 def _is_placeholder(value: str) -> bool:
-    return value.strip().lower() in _PLACEHOLDER_VALUES
+    v = value.strip().lower()
+    if v in _PLACEHOLDER_VALUES:
+        return True
+    # Placeholder hosts incl. subdomains: api.example.com,
+    # machine-a.example.com, example.org/.net -- but a real key/id
+    # merely containing "example" is NOT a placeholder.
+    host = urllib.parse.urlsplit(v).hostname if "://" in v else v
+    return bool(host) and (host == "example.com" or host.endswith(".example.com")
+                           or host in ("example.org", "example.net"))
+
+
+def _valid_machine_id(machine_id: Any) -> str:
+    if (not isinstance(machine_id, str) or not machine_id.strip()
+            or machine_id != machine_id.strip() or len(machine_id) > 128
+            or any(ord(c) < 33 or ord(c) == 127 for c in machine_id)
+            or _is_placeholder(machine_id)):
+        raise PlatformUnknownError(f"invalid machine id {machine_id!r} (fail-closed)")
+    return machine_id
 
 
 def _retry_after_seconds(headers: Any) -> float:
@@ -165,7 +184,7 @@ def _require_env(name: str) -> str:
 def machine_ids_from_env() -> list[str]:
     """Machine ids from INSTABOX_MACHINE_IDS (comma-separated)."""
     raw = _require_env("INSTABOX_MACHINE_IDS")
-    ids = [part.strip() for part in raw.split(",") if part.strip()]
+    ids = [_valid_machine_id(part.strip()) for part in raw.split(",") if part.strip()]
     if len(ids) < 2:
         raise PlatformUnknownError(
             "INSTABOX_MACHINE_IDS must list at least 2 machines"
@@ -206,7 +225,7 @@ class InstaBoxAdapter:
         allowed_machine_ids: Optional[Any] = None,
     ) -> None:
         # Explicit arguments win (tests); otherwise environment only.
-        self._base = (api_base or _require_env("INSTABOX_API_BASE")).rstrip("/")
+        self._base = (api_base or _require_env("INSTABOX_API_BASE")).strip().rstrip("/")
         _parts = urllib.parse.urlsplit(self._base)
         if (_parts.scheme != "https" or not _parts.hostname
                 or _parts.username or _parts.password
@@ -216,7 +235,9 @@ class InstaBoxAdapter:
                 "userinfo/query/fragment (fail-closed)")
         if _is_placeholder(self._base):
             raise PlatformUnknownError("api_base still contains a placeholder")
-        self._api_key = api_key or _require_env("INSTABOX_API_KEY")
+        self._api_key = (api_key or _require_env("INSTABOX_API_KEY")).strip()
+        if not self._api_key:
+            raise PlatformUnknownError("api_key is blank (fail-closed)")
         if _is_placeholder(self._api_key):
             raise PlatformUnknownError("api_key still contains a placeholder")
         timeout = timeout_seconds
@@ -248,9 +269,8 @@ class InstaBoxAdapter:
         if allowed_machine_ids is None:
             self._allowed: Optional[frozenset] = None
         else:
-            allowed = frozenset(
-                str(mid).strip() for mid in allowed_machine_ids if str(mid).strip()
-            )
+            allowed = frozenset(_valid_machine_id(str(mid).strip())
+                                for mid in allowed_machine_ids if str(mid).strip())
             if not allowed:
                 raise PlatformUnknownError(
                     "allowed_machine_ids is empty; refusing to run (fail-closed)"
@@ -258,6 +278,7 @@ class InstaBoxAdapter:
             self._allowed = allowed
 
     def _check_allowed(self, machine_id: str) -> None:
+        _valid_machine_id(machine_id)
         if self._allowed is not None and machine_id not in self._allowed:
             raise PlatformUnknownError(
                 f"machine {machine_id!r} does not belong to this account; "
@@ -290,6 +311,7 @@ class InstaBoxAdapter:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            retry_after = 0.0  # never carry a stale Retry-After across attempts
             request = urllib.request.Request(
                 url,
                 data=b"{}" if method == "POST" else None,
@@ -337,7 +359,10 @@ class InstaBoxAdapter:
                 raise PlatformUnknownError(
                     f"{method} {path} -> HTTP {status}; treating state as unknown"
                 ) from exc
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            except PlatformUnknownError:
+                raise  # e.g. redirect refused: fail closed, no retry
+            except (urllib.error.URLError, TimeoutError, OSError,
+                    http.client.HTTPException, ConnectionError) as exc:
                 last_error = PlatformUnknownError(
                     f"{method} {path} transport error: {exc.__class__.__name__}"
                 )
@@ -394,11 +419,27 @@ class InstaBoxAdapter:
             if isinstance(named, str) and named and named != machine_id:
                 raise PlatformUnknownError(
                     f"payload is for {named!r}, not {machine_id!r}; state unknown")
-        # A future cooldown-until timestamp outranks a stale status word.
+        # A future cooldown-until outranks a stale status word.
+        # Accept epoch seconds, epoch milliseconds, or ISO-8601 --
+        # mixing them up silently misreads cooldown by 1000x.
         for field in ("cooldown_until", "cooldownUntil"):
             value = node.get(field)
-            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > time.time():
+            ts = None
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                ts = value / 1000.0 if value > 1e11 else float(value)
+            elif isinstance(value, str) and value.strip():
+                try:
+                    import datetime
+                    ts = datetime.datetime.fromisoformat(
+                        value.strip().replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    raise PlatformUnknownError(
+                        f"unparseable {field} for {machine_id}; state unknown")
+            if ts is not None and ts > time.time():
                 return "cooldown"
+        # desiredState=suspended with a non-running state word means
+        # manually suspended (reference platform shape).
+        desired = node.get("desiredState") or node.get("desired_state")
         raw = None
         for field in ("status", "state", "phase"):
             if isinstance(node.get(field), str) and node[field].strip():
@@ -408,7 +449,10 @@ class InstaBoxAdapter:
             raise PlatformUnknownError(
                 f"unrecognised status {raw!r} for {machine_id}; state unknown"
             )
-        return _STATE_ALIASES[raw]
+        state = _STATE_ALIASES[raw]
+        if state != "running" and isinstance(desired, str) and desired.strip().lower() == "suspended":
+            return "suspended"
+        return state
 
     def _action(self, machine_id: str, action: str) -> None:
         self._check_allowed(machine_id)
@@ -433,10 +477,13 @@ class InstaBoxAdapter:
 _ACCOUNT_ENV_RE = re.compile(
     r"^ACCOUNT_([A-Z0-9]+)_(API_KEY|API_BASE|MACHINE_ID|MACHINE_IDS)$"
 )
-# The ACCOUNT_<LABEL>_ prefix is reserved for this adapter.  A variable
-# like ACCOUNT_C_KEY (typo for ACCOUNT_C_API_KEY) must fail closed,
-# not silently drop account C while A and B start up unmanaged.
-_ACCOUNT_PREFIX_RE = re.compile(r"^ACCOUNT_[A-Z0-9]+_")
+# The ACCOUNT_<LABEL>_ prefix is reserved for this adapter, but only
+# variables that look like adapter config fail closed: a typo like
+# ACCOUNT_C_KEY (or a lowercase label) must not silently drop an
+# account, while unrelated ACCOUNT_ID / ACCOUNT_NAME variables from
+# other programs are ignored.
+_ACCOUNT_LIKE_RE = re.compile(r"^ACCOUNT_([A-Za-z0-9]+)_(.+)$")
+_KNOWN_SUFFIXES = ("API_KEY", "API_BASE", "MACHINE_ID", "MACHINE_IDS")
 
 
 def _account_labels_from_env() -> set[str]:
@@ -445,12 +492,21 @@ def _account_labels_from_env() -> set[str]:
         match = _ACCOUNT_ENV_RE.match(name)
         if match:
             labels.add(match.group(1))
-        elif _ACCOUNT_PREFIX_RE.match(name):
+            continue
+        like = _ACCOUNT_LIKE_RE.match(name)
+        if not like:
+            continue
+        label, suffix = like.group(1), like.group(2)
+        if suffix in _KNOWN_SUFFIXES:
+            raise PlatformUnknownError(
+                f"account label in {name!r} must be uppercase [A-Z0-9]+ "
+                "(fail-closed)")
+        if any(k in suffix for k in ("KEY", "MACHINE", "BASE", "TOKEN")):
             raise PlatformUnknownError(
                 f"unrecognised account environment variable {name!r}; "
                 "expected ACCOUNT_<LABEL>_API_KEY / _MACHINE_ID / "
-                "_MACHINE_IDS / _API_BASE (fail-closed)"
-            )
+                "_MACHINE_IDS / _API_BASE (fail-closed)")
+        # else: unrelated ACCOUNT_* variable, ignore.
     return labels
 
 
@@ -485,8 +541,7 @@ class MultiAccountAdapter:
                 "at least 2 machines must be mapped (fail-closed)"
             )
         for machine_id, label in machine_to_account.items():
-            if not isinstance(machine_id, str) or not machine_id.strip():
-                raise PlatformUnknownError("empty/non-string machine id in mapping")
+            _valid_machine_id(machine_id)
             if label not in accounts:
                 raise PlatformUnknownError(
                     f"machine {machine_id!r} maps to unconfigured "
@@ -541,21 +596,16 @@ class MultiAccountAdapter:
         account API failed (outage / wrong key / rate limit).  One
         account's failure never masks or blocks the others.
         """
-        states: dict[str, str] = {}
-        for machine_id in self.machine_ids:
+        # Parallel per machine: serial calls stack each account's
+        # deadline budget and can blow the keeper tick window.
+        def _one(mid: str) -> str:
             try:
-                states[machine_id] = self.get_state(machine_id)
+                return self.get_state(mid)
             except Exception:
-                # PlatformUnknownError is the expected path; anything
-                # else (a custom opener raising its own error type, a
-                # stdlib surprise) must still isolate to this machine
-                # as "unknown" instead of losing every account's
-                # state.  BaseException (KeyboardInterrupt etc.) is
-                # deliberately NOT caught.  "unknown" => api_ok=False
-                # for that machine; never feed it to state matching
-                # as if it were a real state.
-                states[machine_id] = "unknown"
-        return states
+                return "unknown"  # isolate; BaseException not caught
+        ids = self.machine_ids
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(ids))) as pool:
+            return dict(zip(ids, pool.map(_one, ids)))
 
     def resume(self, machine_id: str) -> None:
         self._client_for(machine_id).resume(machine_id)

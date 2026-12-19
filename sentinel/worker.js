@@ -110,13 +110,13 @@ function sentinelMode(env) {
 // label (single-account setups) use the legacy pair.
 function credentialFor(env, machine) {
   if (machine.account) {
-    const credential = env[`PROVIDER_CREDENTIAL_${machine.account}`];
-    const base = env[`PROVIDER_API_BASE_${machine.account}`] || env.PROVIDER_API_BASE;
+    const credential = (env[`PROVIDER_CREDENTIAL_${machine.account}`] || "").trim();
+    const base = (env[`PROVIDER_API_BASE_${machine.account}`] || env.PROVIDER_API_BASE || "").trim();
     return credential && base ? { base, credential } : null;
   }
-  return env.PROVIDER_API_BASE && env.PROVIDER_CREDENTIAL
-    ? { base: env.PROVIDER_API_BASE, credential: env.PROVIDER_CREDENTIAL }
-    : null;
+  const base = (env.PROVIDER_API_BASE || "").trim();
+  const credential = (env.PROVIDER_CREDENTIAL || "").trim();
+  return base && credential ? { base, credential } : null;
 }
 
 // Isolate-local rate limiter.  It resets when the isolate recycles;
@@ -141,8 +141,8 @@ function rateLimited(request) {
 }
 
 async function tokenOk(request, env) {
-  const presented = request.headers.get("x-sentinel-token") || "";
-  const expected = env.SENTINEL_TOKEN || "";
+  const presented = (request.headers.get("x-sentinel-token") || "").trim();
+  const expected = (env.SENTINEL_TOKEN || "").trim();
   if (!expected) return false;
   // Compare fixed-length SHA-256 digests so neither length nor
   // prefix leaks through timing.
@@ -172,7 +172,7 @@ async function readState(env) {
     if (hit) candidates.push(await hit.json());
   } catch (_) { /* KV copy may still exist */ }
   const valid = candidates.filter(
-    (s) => s && Number.isInteger(s.fence) && s.fence >= 0 && s.fence <= MAX_FENCE
+    (s) => s && Number.isSafeInteger(s.fence) && s.fence >= 0 && s.fence <= MAX_FENCE
   );
   if (!valid.length) return null;
   valid.sort((a, b) =>
@@ -182,14 +182,14 @@ async function readState(env) {
 }
 
 async function writeState(env, state) {
-  if (!Number.isInteger(state.fence) || state.fence < 0 || state.fence > MAX_FENCE) {
+  if (!Number.isSafeInteger(state.fence) || state.fence < 0 || state.fence > MAX_FENCE) {
     throw new Error("fence out of range");
   }
   await env.SENTINEL_KV.put(STATE_KEY, JSON.stringify(state));
   try {
     await caches.default.put(
       new Request("https://sentinel-state.example.com/" + STATE_KEY),
-      new Response(JSON.stringify(state), { headers: { "content-type": "application/json" } })
+      new Response(JSON.stringify(state), { headers: { "content-type": "application/json", "cache-control": "no-store" } })
     );
   } catch (_) { /* KV is the durable copy */ }
 }
@@ -204,11 +204,11 @@ async function dutyHealthy(duty) {
   try {
     // redirect:"manual": a platform sleep/landing page answering
     // 302->200 must not count as the duty machine being healthy.
-    const res = await fetch(duty.baseUrl + "/health", {
+    const res = await fetch(duty.baseUrl.replace(/\/+$/, "") + "/health", {
       redirect: "manual",
       signal: AbortSignal.timeout(8000),
     });
-    if (res.status < 200 || res.status >= 300) return false;
+    if (res.status < 200 || res.status >= 300) { await res.body?.cancel().catch(() => {}); return false; }
     // A parked/sleep page can still answer 200 with HTML.  Require
     // the machine's own health contract: JSON with ok === true
     // (adapt to your service's health payload / custom header).
@@ -265,7 +265,9 @@ async function wakeMachine(env, machine) {
       body: "{}",
       signal: AbortSignal.timeout(10000),
     });
-    return { ok: res.status >= 200 && res.status < 300, reason: `provider_status_${res.status}` };
+    const ok = res.status >= 200 && res.status < 300;
+    await res.body?.cancel().catch(() => {});
+    return { ok, reason: `provider_status_${res.status}` };
   } catch (_) {
     return { ok: false, reason: "provider_fetch_error" };
   }
@@ -303,7 +305,7 @@ async function scheduledTick(env) {
   // themselves; using it here would make stale never trigger and
   // the sentinel would probe a long-rotated duty assignment.
   if (Date.now() - (state.lastHeartbeatAt || 0) > HEARTBEAT_STALE_MS) {
-    if (!state.needsWake) {
+    if (!state.needsWake || state.lastWakeReason !== "heartbeat_stale") {
       state.needsWake = true; state.lastWakeReason = "heartbeat_stale";
       await writeStateIfUnchanged(env, state, state._readVersion);
     }
@@ -319,6 +321,7 @@ async function scheduledTick(env) {
     if (state.consecutiveFailures || state.needsWake) {
       state.consecutiveFailures = 0;
       state.needsWake = false;
+      if (state.lastWakeReason === "heartbeat_stale") state.lastWakeReason = null;
       state.updatedAt = Date.now();
       await writeStateIfUnchanged(env, state, state._readVersion);
     }
@@ -378,57 +381,67 @@ async function scheduledTick(env) {
     state.needsWake = true;
   }
   await writeStateIfUnchanged(env, state, state._readVersion);
-  return { action: "wake_one", machine: standby.id, ...result };
+  const attempted = result.ok || result.reason.startsWith("provider_status_")
+    || result.reason === "provider_fetch_error" || result.reason === "wake_exception";
+  return { action: attempted ? "wake_one" : "none", machine: standby.id,
+           needsWake: state.needsWake, ...result };
+}
+
+const NO_STORE = { "cache-control": "no-store" };
+function text(body, status) { return new Response(body, { status, headers: NO_STORE }); }
+function json(body, status = 200) {
+  return Response.json(body, { status, headers: NO_STORE });
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    // Rate-limit BEFORE token checks so unauthenticated floods are
+    // blunted before any crypto/KV work.
+    if (rateLimited(request)) return text("rate limited", 429);
 
     if (url.pathname === "/health") {
-      if (rateLimited(request)) return new Response("rate limited", { status: 429 });
-      return Response.json({ ok: true });
+      return json({ ok: true });
     }
 
     // Everything below requires the header token.  Tokens in the query
     // string are rejected outright so they never land in access logs.
     if (url.searchParams.has("token")) {
-      return new Response("token must be sent via header", { status: 400 });
+      return text("token must be sent via header", 400);
     }
-    if (!(await tokenOk(request, env))) return new Response("unauthorized", { status: 401 });
-    if (rateLimited(request)) return new Response("rate limited", { status: 429 });
+    if (!(await tokenOk(request, env))) return text("unauthorized", 401);
 
     if (url.pathname === "/heartbeat" && request.method === "POST") {
       const body = await request.json().catch(() => null);
       const dutyMachine = body && machineById(body.dutyId);
       if (!dutyMachine || dutyMachine.role !== "service") {
-        return new Response("bad heartbeat", { status: 400 });
+        return text("bad heartbeat", 400);
       }
       if (body.nextDutyId != null) {
         const next = machineById(body.nextDutyId);
         if (!next || next.role !== "service" || next.id === body.dutyId) {
-          return new Response("bad nextDutyId", { status: 400 });
+          return text("bad nextDutyId", 400);
         }
       }
-      if (!Number.isInteger(body.fence) || body.fence < 0 || body.fence > MAX_FENCE) {
-        return new Response("fence out of range", { status: 400 });
+      if (!Number.isSafeInteger(body.fence) || body.fence < 0 || body.fence > MAX_FENCE) {
+        return text("fence out of range", 400);
       }
       // seq is the keeper's GLOBAL monotonic heartbeat sequence
       // (one counter for the whole rotation, not per machine).
       // Missing/null/float/string/negative seq must not bypass
       // replay protection by being coerced to 0.
-      if (!Number.isInteger(body.seq) || body.seq < 0) {
-        return new Response("seq must be a non-negative integer", { status: 400 });
+      if (!Number.isSafeInteger(body.seq) || body.seq < 0) {
+        return text("seq must be a non-negative integer", 400);
       }
       const PLATFORM_STATUSES = ["running", "suspended", "cooldown", "down", "unknown"];
       if (body.platformStatus != null &&
           (typeof body.platformStatus !== "string" || body.platformStatus.length > 32 ||
            !PLATFORM_STATUSES.includes(body.platformStatus))) {
-        return new Response("bad platformStatus", { status: 400 });
+        return text("bad platformStatus", 400);
       }
       const current = await readState(env);
       if (current && body.fence < current.fence) {
-        return new Response("stale fence", { status: 409 });
+        return text("stale fence", 409);
       }
       // Same fence, older/equal seq = replayed heartbeat; accepting it
       // would roll duty assignment backwards.
@@ -437,14 +450,32 @@ export default {
       // naming a different duty machine rolls the assignment back.
       if (current && body.fence === current.fence &&
           body.seq <= (current.seq || 0)) {
-        return new Response("stale seq", { status: 409 });
+        return text("stale seq", 409);
       }
       // A duty change means the failure history belongs to the OLD
       // duty machine.  Carrying consecutiveFailures/needsWake across
       // a handover would let one slow cold-start probe of the new
       // duty machine trigger an immediate wake of the resting
       // standby -- exactly the clock alignment this kit prevents.
+      // dutyResumedAt is epoch SECONDS on the wire (Python keeper
+      // convention); values already in milliseconds are accepted,
+      // absurd future values are rejected instead of stretching
+      // the cold-start tolerance.
+      let dutyResumedAtMs = null;
+      if (body.dutyResumedAt != null) {
+        if (!Number.isFinite(body.dutyResumedAt) || body.dutyResumedAt < 0) {
+          return text("bad dutyResumedAt", 400);
+        }
+        dutyResumedAtMs = body.dutyResumedAt < 1e11
+          ? body.dutyResumedAt * 1000 : body.dutyResumedAt;
+        if (dutyResumedAtMs > Date.now() + 5 * 60 * 1000) {
+          return text("dutyResumedAt too far in future", 400);
+        }
+        dutyResumedAtMs = Math.min(dutyResumedAtMs, Date.now());
+      }
       const dutyChanged = Boolean(current) && current.dutyId !== body.dutyId;
+      const recoveredFromStale = Boolean(current)
+        && current.lastWakeReason === "heartbeat_stale";
       const state = {
         dutyId: body.dutyId,
         nextDutyId: body.nextDutyId || null,
@@ -454,30 +485,33 @@ export default {
         // Clamp to now: a keeper clock running ahead of the Worker
         // must not push dutyResumedAt into the future and stretch
         // the cold-start tolerance (delaying a needed wake).
-        dutyResumedAt: Number.isFinite(body.dutyResumedAt) && body.dutyResumedAt > 0
-          ? Math.min(body.dutyResumedAt, Date.now())
+        dutyResumedAt: dutyResumedAtMs != null && dutyResumedAtMs > 0
+          ? dutyResumedAtMs
           : (dutyChanged ? Date.now() : (current && current.dutyResumedAt) || 0),
         consecutiveFailures: dutyChanged ? 0 : (current ? current.consecutiveFailures || 0 : 0),
-        needsWake: dutyChanged ? false : (current ? Boolean(current.needsWake) : false),
+        needsWake: (dutyChanged || recoveredFromStale)
+          ? false : (current ? Boolean(current.needsWake) : false),
         // Wake bookkeeping belongs to the old duty's incident;
         // carrying it across a handover would suppress (or
         // misattribute) the new duty's first wake.
         lastWakeAttemptAt: dutyChanged ? 0 : (current ? current.lastWakeAttemptAt || 0 : 0),
         lastWakeId: dutyChanged ? null : (current ? current.lastWakeId || null : null),
-        lastWakeReason: dutyChanged ? null : (current ? current.lastWakeReason || null : null),
+        lastWakeReason: (dutyChanged || recoveredFromStale)
+          ? null : (current ? current.lastWakeReason || null : null),
+        lastWakeAt: dutyChanged ? null : (current ? current.lastWakeAt || null : null),
         lastHeartbeatAt: Date.now(),
         updatedAt: Date.now(),
       };
       await writeState(env, state);
-      return Response.json({ ok: true });
+      return json({ ok: true });
     }
 
     if (url.pathname === "/status" && request.method === "GET") {
       const state = await readState(env);
-      return Response.json({ ok: true, mode: sentinelMode(env), state });
+      return json({ ok: true, mode: sentinelMode(env), state });
     }
 
-    return new Response("not found", { status: 404 });
+    return text("not found", 404);
   },
 
   async scheduled(event, env, ctx) {

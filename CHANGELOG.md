@@ -5,6 +5,26 @@
 
 ## Unreleased
 
+- Gemini + ChatGPT 合并审查一次性修复：keeper 交班后 suspend 前确认
+  新值班 running、冷启动 Fail-Closed（未知/他人 running 不冷启动）、
+  duty down 可 start、probe 结果上报、执行意图账本+崩溃恢复复核、
+  tick 账本按龄修剪、心跳跨 boot 重放退役+5 秒时钟容忍、fence 与
+  arbiter 对齐、keeper/epoch 跨进程 flock；scheduler 严格数值校验、
+  PendingQueue 缺失清幽灵/OSError 不隔离健康队列/`__len__` 重载、
+  `phase_offsets` 改为与轮班表一致的 index×班长；适配器 HTTPException
+  捕获、Retry-After 不跨 attempt、cooldown_until 毫秒/ISO、占位符
+  子域名、machine id 逐个校验、env 前缀收窄、get_all_states 并行；
+  哨兵 seq 安全整数、dutyResumedAt 秒制、lastWakeAt 保留、
+  heartbeat_stale 恢复清除、限流前置、probe_only 不再报 wake_one、
+  baseUrl 尾斜杠/凭据 trim/cache-control/响应体 cancel；模拟
+  suspend 漏触发、全局最低上限、冷却精确 60 分钟、pick_next 避近
+  上限（结果表已更新）；单一配置源 `load_config`（`run_cap_tiers`
+  更名、`cooldown_tier_minutes`）、生产入口 `examples/keeper_main.py`。
+  **破坏性**：`phase_offsets` 语义变更；哨兵 `dutyResumedAt` 按秒
+  解读（毫秒兼容）；config `cooldown_tiers` 更名为 `run_cap_tiers`
+  （旧名仍兼容）。KV→Durable Object 与 fencing 非完整分布式锁的
+  边界已在 README 写明。
+
 - Gemini 代码级审查修复：哨兵 `lastHeartbeatAt` 与 cron `updatedAt` 拆分
   （陈旧判定不再被 cron 自刷新掩盖）、heartbeat `seq` 强制非负整数且
   同 fence 全局单调（防跨 dutyId 重放回滚）、唤醒冷却成功失败都约束、

@@ -214,3 +214,37 @@ test("successful wake still bound by retry cooldown; health needs ok body", asyn
   assert.equal(result.reason, "wake_retry_cooldown");
   assert.equal(wakes(), 1);
 });
+
+test("dutyResumedAt seconds, unsafe seq, future rejected; probe_only action none", async () => {
+  const { env, store } = makeEnv({ SENTINEL_MODE: "probe_only" });
+  stubFetch(async () => new Response("down", { status: 503 }));
+  const post = (body) => worker.fetch(new Request("https://sentinel.invalid/heartbeat", {
+    method: "POST", headers: { "x-sentinel-token": "test-token-not-real" },
+    body: JSON.stringify(body) }), env);
+  assert.equal((await post({ dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq: 1e20 })).status, 400);
+  assert.equal((await post({ dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq: 1,
+    dutyResumedAt: Date.now() / 1000 + 3600 })).status, 400);
+  const secs = Math.floor(Date.now() / 1000) - 3600;
+  await heartbeat(env, { dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq: 1, dutyResumedAt: secs });
+  assert.ok(Math.abs(store.get("sentinel-state-v1").dutyResumedAt - secs * 1000) < 2000);
+  await tick(env); await tick(env);
+  const result = await tick(env);
+  assert.equal(result.action, "none"); // probe_only must not claim wake_one
+  assert.equal(result.needsWake, true);
+});
+
+test("heartbeat recovers heartbeat_stale; lastWakeAt preserved", async () => {
+  const { env, store } = makeEnv({ SENTINEL_MODE: "probe_only" });
+  stubFetch(async () => new Response("down", { status: 503 }));
+  await heartbeat(env, { dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq: 1, dutyResumedAt: 1 });
+  const st = store.get("sentinel-state-v1");
+  st.lastHeartbeatAt = Date.now() - 20 * 60 * 1000; st.lastWakeAt = 12345;
+  store.set("sentinel-state-v1", st);
+  await tick(env);
+  assert.equal(store.get("sentinel-state-v1").lastWakeReason, "heartbeat_stale");
+  await heartbeat(env, { dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq: 2, dutyResumedAt: 1 });
+  const after = store.get("sentinel-state-v1");
+  assert.equal(after.needsWake, false);
+  assert.equal(after.lastWakeReason, null);
+  assert.equal(after.lastWakeAt, 12345);
+});

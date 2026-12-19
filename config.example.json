@@ -1,11 +1,6 @@
 {
   "_comment": "Copy to config.json and replace every placeholder. Never put credentials in this file: secrets come from environment variables only.",
   "cooldown_minutes": 60,
-  "cooldown_tiers": [
-    120,
-    240,
-    480
-  ],
   "idle_pause_minutes": 30,
   "keeper": {
     "_comment": "fail_closed must stay true: unknown API state means touch nothing.",
@@ -45,5 +40,17 @@
     "base_url": "https://sentinel.example.com",
     "enabled": false
   },
-  "shift_minutes": 180
+  "shift_minutes": 180,
+  "run_cap_tiers": [
+    120,
+    240,
+    480
+  ],
+  "_run_cap_tiers_comment": "continuous-run cap ladder (tier-up after cooldown); NOT cooldown durations",
+  "cooldown_tier_minutes": [
+    15,
+    75,
+    135
+  ],
+  "_cooldown_comment": "cooldown_minutes is the planning scalar; cooldown_tier_minutes optionally lists escalating cooldowns (example platform approx 5-20/60-75/120-135, planning uses the worst tier). Verify against your platform."
 }

@@ -354,5 +354,43 @@ class GeminiReviewTests(unittest.TestCase):
         future = email.utils.formatdate(_t.time() + 10, usegmt=True)
         self.assertTrue(0 < _retry_after_seconds({"Retry-After": future}) <= 30)
 
+class ReviewFixAdapterTests(unittest.TestCase):
+    def _adapter(self, opener):
+        return InstaBoxAdapter(api_base="https://api.invalid", api_key="key-not-real",
+                               opener=opener, sleep=lambda _s: None)
+    def test_http_exception_is_unknown_not_crash(self):
+        import http.client
+        def opener(req, timeout=None): raise http.client.RemoteDisconnected("x")
+        with self.assertRaises(PlatformUnknownError):
+            self._adapter(opener).get_state("machine-a")
+    def test_cooldown_until_ms_and_iso_and_desired_state(self):
+        import time as _t, datetime
+        future_ms = (_t.time() + 600) * 1000
+        self.assertEqual(InstaBoxAdapter._extract_state(
+            {"status": "running", "cooldownUntil": future_ms}, "m"), "cooldown")
+        iso = datetime.datetime.fromtimestamp(_t.time() + 600, datetime.timezone.utc).isoformat()
+        self.assertEqual(InstaBoxAdapter._extract_state(
+            {"status": "running", "cooldown_until": iso}, "m"), "cooldown")
+        self.assertEqual(InstaBoxAdapter._extract_state(
+            {"status": "paused", "desiredState": "suspended"}, "m"), "suspended")
+    def test_placeholder_subdomain_and_blank_key_and_bad_id(self):
+        with self.assertRaises(PlatformUnknownError):
+            InstaBoxAdapter(api_base="https://api.example.com", api_key="k",
+                            opener=lambda *a, **k: None, sleep=lambda _s: None)
+        with self.assertRaises(PlatformUnknownError):
+            InstaBoxAdapter(api_base="https://api.invalid", api_key="   ",
+                            opener=lambda *a, **k: None, sleep=lambda _s: None)
+        a = self._adapter(lambda *x, **k: None)
+        for bad in ("", " machine-a", "machine a", "x" * 200):
+            with self.assertRaises(PlatformUnknownError):
+                a.get_state(bad)
+    def test_unrelated_account_env_ignored_lowercase_rejected(self):
+        from instabox_adapter import _account_labels_from_env
+        with mock.patch.dict(os.environ, {"ACCOUNT_ID": "123", "ACCOUNT_NAME": "x"}, clear=True):
+            self.assertEqual(_account_labels_from_env(), set())
+        with mock.patch.dict(os.environ, {"ACCOUNT_a_API_KEY": "k"}, clear=True):
+            with self.assertRaises(PlatformUnknownError):
+                _account_labels_from_env()
+
 if __name__ == "__main__":
     unittest.main()

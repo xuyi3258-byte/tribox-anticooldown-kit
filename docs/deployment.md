@@ -57,6 +57,12 @@ README 讲原理与边界，本文是照着做的顺序清单。每一步没过�
 
 ## 6. keeper 常驻与防重入
 
+- [ ] 入口胶水从 `examples/keeper_main.py` 改起（默认影子、
+      `--execute` 才执行）；轮班时钟、哨兵心跳 POST、入口目标
+      推送由部署者接。配置只改 `config.json` 一处
+      （`scheduler.load_config` 校验），哨兵 MACHINES 与适配器
+      映射从配置派生，不要三处手同步。
+
 - [ ] systemd 模板 `examples/deploy/keeper.service` /
       `keeper.timer`，或 cron + flock 示例
       `examples/deploy/keeper.cron.example`——单次 API 慢时

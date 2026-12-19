@@ -95,4 +95,24 @@ class PersistenceTests(unittest.TestCase):
         self.assertFalse(k.observe_heartbeat(hb))
         self.assertTrue(k.observe_heartbeat(Heartbeat.new("a",fence_token=5)))
 
+class ExecuteRecoveryTests(unittest.TestCase):
+    def test_probe_result_reported_and_start_supported(self):
+        c=FakeClient(); k=Keeper(c)
+        out=k.execute([KeeperDecision("probe","a","x"),KeeperDecision("start","b","y")],api_ok=True)
+        self.assertIn("probe:a:running:x",out); self.assertIn(("start","b"),c.calls)
+    def test_crash_intent_recovery_rechecks_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            path=str(Path(td)/"k.json")
+            class Stateful(FakeClient):
+                def __init__(self): super().__init__(); self.state="running"
+                def get_state(self,m): return self.state
+            c=Stateful(); k=Keeper(c,state_path=path)
+            # Simulate crash after provider applied resume, before ledger:
+            k._pending_intent={"tick_id":"t-crash","seq":1,"actions":[["resume","b","x"]],"at":0}
+            k._persist()
+            k2=Keeper(c,state_path=path)
+            out=k2.execute([KeeperDecision("resume","b","x")],api_ok=True,tick_id="t-crash")
+            self.assertEqual(out,["already:resume:b:x"])
+            self.assertNotIn(("resume","b"),c.calls)
+
 if __name__=="__main__": unittest.main()

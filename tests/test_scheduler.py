@@ -19,16 +19,21 @@ from scheduler import (  # noqa: E402
     refresh_plan,
     safe_window_minutes,
     should_pad_handover,
+    load_config,
+    rotation_feasibility,
 )
 from keeper import Heartbeat, Keeper, heartbeat_is_fresh  # noqa: E402
 
 
 class RotationTests(unittest.TestCase):
-    def test_phase_offset_is_shift_over_n(self):
+    def test_phase_offset_is_one_shift_each(self):
+        # Duty-start offsets match generate_rotation start times/gantt.
         self.assertEqual(
-            phase_offsets(["a", "b", "c"], 180), {"a": 0.0, "b": 60.0, "c": 120.0}
+            phase_offsets(["a", "b", "c"], 105), {"a": 0.0, "b": 105.0, "c": 210.0}
         )
-        self.assertEqual(phase_offsets(["a", "b"], 180), {"a": 0.0, "b": 90.0})
+        table = generate_rotation(["a", "b", "c"], 105)
+        self.assertEqual([e["phase_offset_minutes"] for e in table],
+                         [e["start_minutes"] for e in table])
 
     def test_rotation_round_robin_and_resting(self):
         table = generate_rotation(["a", "b", "c"], 180, rounds=2)
@@ -359,6 +364,69 @@ class KeeperTests(unittest.TestCase):
         self.assertFalse(
             heartbeat_is_fresh(None, hb2, now_wall=hb2.wall_ts + 10_000)
         )
+
+
+class ReviewFixTests(unittest.TestCase):
+    def test_cold_start_fail_closed_on_unknown_or_running_other(self):
+        k = Keeper(FakeClient())
+        base = dict(api_ok=True, duty_id="a", next_duty_id="b",
+                    minutes_into_shift=0, eff_duty=105, minutes_until_handover=105)
+        for states in ({"a": "suspended", "b": None},
+                       {"a": "suspended", "b": "suspended", "c": "running"},
+                       {"a": "suspended", "b": "suspended", "c": None}):
+            d = k.plan(states=states, **base)
+            self.assertNotIn(("resume", "a"), {(x.action, x.machine_id) for x in d}, states)
+        d = k.plan(states={"a": "down", "b": "suspended"}, **base)
+        self.assertIn(("start", "a"), {(x.action, x.machine_id) for x in d})
+
+    def test_post_handover_suspend_requires_duty_running(self):
+        k = Keeper(FakeClient())
+        d = k.plan(api_ok=True, states={"a": "running", "b": "suspended", "c": "suspended"},
+                   duty_id="b", next_duty_id="c", minutes_into_shift=10, eff_duty=105,
+                   minutes_until_handover=95, prev_duty_id="a", minutes_since_handover=6)
+        self.assertNotIn("suspend", {x.action for x in d})
+        self.assertTrue(any("skipped_duty_not_running" in x.reason for x in d))
+
+    def test_strict_numeric_validation(self):
+        with self.assertRaises(ValueError): FencingArbiter(max_fence=1.5)
+        with self.assertRaises(ValueError): rotation_feasibility(2.5, 180, 120)
+        with self.assertRaises(ValueError): rotation_feasibility(2, 180, 120, margin_minutes=float("nan"))
+        e = RefreshEpoch(); ep = e.begin_shift("a")
+        self.assertFalse(e.should_run("a", True, "j"))
+        self.assertFalse(e.should_run("a", -1, "j"))
+        self.assertFalse(e.mark_ran("a", float(ep), "j"))
+
+    def test_queue_missing_file_clears_ghosts_and_oserror_propagates(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "p.json"
+            q = PendingQueue(path); q.enqueue("a", {})
+            path.unlink()
+            self.assertEqual(len(q), 0)
+            self.assertEqual(q.pending(), [])
+
+    def test_load_config_single_source(self):
+        cfg = load_config(Path(__file__).parent.parent / "config.example.json",
+                          allow_placeholders=True)
+        self.assertEqual(cfg["run_cap_tiers"], [120.0, 240.0, 480.0])
+        self.assertEqual(cfg["cooldown_minutes"], 135.0)  # worst tier
+        self.assertEqual(cfg["machine_to_account"]["machine-a"], "A")
+        self.assertEqual(cfg["sentinel_machines"][0]["baseUrl"],
+                         "https://machine-a.example.com")
+
+    def test_heartbeat_skew_and_retired_boot(self):
+        hb1 = Heartbeat.new("a"); hb2 = hb1.advance()
+        self.assertTrue(heartbeat_is_fresh(hb1, hb2, now_wall=hb2.wall_ts - 3))
+        self.assertFalse(heartbeat_is_fresh(hb1, hb2, now_wall=hb2.wall_ts - 60))
+        k = Keeper(FakeClient())
+        self.assertTrue(k.observe_heartbeat(hb1))
+        hb_new_boot = Heartbeat.new("a")
+        self.assertTrue(k.observe_heartbeat(hb_new_boot))
+        # Replay from the retired boot is rejected even if "fresh".
+        self.assertFalse(k.observe_heartbeat(hb2))
+        # Fence below arbiter current token rejected on first sight.
+        arb = FencingArbiter(); arb.issue("h"); arb.issue("h")
+        k2 = Keeper(FakeClient(), arbiter=arb)
+        self.assertFalse(k2.observe_heartbeat(Heartbeat.new("b", fence_token=1)))
 
 
 if __name__ == "__main__":

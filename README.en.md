@@ -31,7 +31,7 @@ both hit the cap together. Two iron rules follow:
 
 ## Mechanisms
 
-- **Phase offset = shift / N** so run clocks never line up.
+- **Duty-start phase offset = one effective shift** per machine, so run clocks never line up.
 - **Effective duty** = `min(shift, cap − PAD)`, PAD = Pre-emptive
   Avoidance Deadline (handover buffer, default **15 min**). Cap 120 +
   shift 180 → effective duty 105.
