@@ -1,0 +1,21 @@
+# systemd unit example: run one keeper tick per timer firing.
+# Copy to /etc/systemd/system/keeper.service and adjust paths/user.
+# Secrets come from the EnvironmentFile (mode 600, owned by the
+# service user) -- never put tokens in this unit file.
+[Unit]
+Description=tribox anti-cooldown keeper (one tick)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=keeper
+WorkingDirectory=/opt/tribox-anticooldown-kit
+EnvironmentFile=/etc/tribox/keeper.env
+# flock -n: if a previous tick is still running (slow platform API),
+# skip this one instead of overlapping two keepers.
+ExecStart=/usr/bin/flock -n /run/tribox-keeper.lock /usr/bin/python3 /opt/tribox-anticooldown-kit/keeper_tick.py
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

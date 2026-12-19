@@ -38,6 +38,7 @@ __all__ = [
     "generate_rotation",
     "generate_pool_rotation",
     "eff_duty_minutes",
+    "rotation_feasibility",
     "safe_window_minutes",
     "should_pad_handover",
     "may_touch",
@@ -163,6 +164,66 @@ def eff_duty_minutes(
     if pad_minutes < 0:
         raise ValueError("pad_minutes must be >= 0")
     return max(0.0, min(float(shift_minutes), float(run_cap_minutes) - float(pad_minutes)))
+
+
+def rotation_feasibility(
+    machine_count: int,
+    shift_minutes: float,
+    run_cap_minutes: float,
+    *,
+    pad_minutes: float = 15.0,
+    idle_pause_minutes: float = 30.0,
+    prewarm_minutes: float = 5.0,
+    cooldown_minutes: float = 60.0,
+    margin_minutes: float = 10.0,
+    scheduler_max_delay_minutes: float = 0.0,
+    handover_minutes: float = 5.0,
+) -> dict[str, Any]:
+    """Check rotation parameters against the hard feasibility formulas.
+
+    Returns effective duty, the resting window each machine gets, and a
+    list of violated constraints (empty = feasible).  The formulas:
+
+    * Resting window ``(N-1) * eff_duty - prewarm`` (off-duty time
+      before prewarm wakes it) must exceed ``idle_pause + margin``
+      or a machine is called back
+      before it ever idle-pauses and its run clock never resets.
+      At N=2 this is the binding constraint.
+    * One machine's cooldown must be coverable by the others:
+      ``cooldown <= (N-1) * eff_duty``.
+    * PAD must absorb keeper scheduling jitter:
+      ``pad >= scheduler_max_delay + handover + margin`` when a delay
+      estimate is supplied (e.g. GitHub Actions cron jitter).
+
+    ``run_cap_minutes`` must be the *lowest* cap across machines: when
+    caps differ (one machine tiered up after a cooldown), scheduling
+    each machine by its own cap makes phases drift until they align.
+    """
+    if machine_count < 2:
+        raise ValueError("need at least 2 machines")
+    if idle_pause_minutes < 0 or prewarm_minutes < 0 or cooldown_minutes < 0:
+        raise ValueError("idle/prewarm/cooldown must be >= 0")
+    eff = eff_duty_minutes(shift_minutes, run_cap_minutes, pad_minutes)
+    rest_window = (machine_count - 1) * eff - prewarm_minutes
+    problems: list[str] = []
+    if eff <= 0:
+        problems.append("effective duty is zero: pad at/above run cap")
+    if rest_window <= idle_pause_minutes + margin_minutes:
+        problems.append(
+            "resting window too short to idle-pause and reset the run clock"
+        )
+    if cooldown_minutes > (machine_count - 1) * eff:
+        problems.append("cooldown longer than the other machines can cover")
+    if scheduler_max_delay_minutes > 0 and pad_minutes < (
+        scheduler_max_delay_minutes + handover_minutes + margin_minutes
+    ):
+        problems.append("pad too small for keeper scheduling jitter")
+    return {
+        "feasible": not problems,
+        "eff_duty_minutes": eff,
+        "rest_window_minutes": rest_window,
+        "problems": problems,
+    }
 
 
 def safe_window_minutes(shift_minutes: float, pad_minutes: float = 45.0) -> float:

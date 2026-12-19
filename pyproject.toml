@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tribox-anticooldown-kit"
+version = "0.1.0"
+description = "Anti-cooldown rotation kit for free-tier hosts: phase-staggered duty rotation, Fail-Closed keeper, external sentinel"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+# Zero third-party dependencies: standard library only.
+# examples/instabox_adapter.py and tests/ also use only the stdlib
+# (sentinel tests need Node >= 18, no npm packages).
+dependencies = []
+
+[tool.setuptools]
+py-modules = []
+
+# Test / run commands:
+#   python3 -m unittest discover -s tests -v
+#   node --test tests/sentinel.test.mjs
+#   python3 sim/sim_n.py

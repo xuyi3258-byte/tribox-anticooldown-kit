@@ -1,0 +1,21 @@
+# Cloudflare Worker sentinel deployment example.
+# Copy to wrangler.toml at the repository root, replace placeholders, then:
+#   wrangler kv namespace create SENTINEL_KV   # paste the id below
+#   wrangler secret put SENTINEL_TOKEN        # never write it here
+#   wrangler deploy
+# Default SENTINEL_MODE=probe_only holds no provider credential and
+# only records needsWake; switch to "wake" only after reading the
+# split-brain section in README.md.
+name = "tribox-sentinel"
+main = "sentinel/worker.js"
+compatibility_date = "2024-11-01"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+SENTINEL_MODE = "probe_only"
+
+[[kv_namespaces]]
+binding = "SENTINEL_KV"
+id = "<your-kv-namespace-id>"

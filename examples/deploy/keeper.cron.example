@@ -1,0 +1,6 @@
+# cron example (alternative to systemd): one keeper tick per minute.
+# flock -n prevents overlap when a tick runs long (slow platform API):
+# the overlapping invocation exits immediately instead of racing.
+# Secrets: read from a 600-permission env file inside keeper_tick.py,
+# never inline tokens in crontab.
+* * * * * keeper /usr/bin/flock -n /run/tribox-keeper.lock /usr/bin/python3 /opt/tribox-anticooldown-kit/keeper_tick.py >> /var/log/tribox-keeper.log 2>&1
