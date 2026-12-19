@@ -26,6 +26,26 @@
 // code).  The wake call itself is provider-specific: implement
 // wakeMachine() against your provider's API with a credential taken
 // from an environment secret.
+//
+// ⚠️  EXAMPLE, NOT TURNKEY -- pick ONE of two deployment modes:
+//
+//   Mode A (wake-capable): implement wakeMachine() for your provider
+//   and store the provider credential ONLY as a Worker secret
+//   (e.g. `wrangler secret put PROVIDER_CREDENTIAL`), never in code,
+//   wrangler.toml vars, or the repo.  Understand the risk you accept:
+//   whoever compromises this Worker can wake/suspend your machines.
+//   Scope the credential as narrowly as the provider allows.
+//
+//   Mode B (probe-only, no provider credential): leave
+//   PROVIDER_API_BASE / PROVIDER_CREDENTIAL unset.  wakeMachine()
+//   then returns provider_not_configured and the sentinel can only
+//   observe the duty machine and record state -- it cannot wake
+//   anything.  Pair it with an external keeper/alert channel that
+//   does the waking.  This is the safer default if you do not want
+//   platform credentials living in a third-party Worker at all.
+//
+// Either way the sentinel is a last resort, not the keeper: it cannot
+// run the rotation schedule, and it must never probe resting machines.
 
 const MACHINES = [
   { id: "machine-a", role: "service", baseUrl: "https://machine-a.example.com" },
@@ -113,9 +133,12 @@ async function dutyHealthy(duty) {
   }
 }
 
-// Provider-specific wake.  Placeholder: call your provider's
-// resume/start API for exactly this one machine, with the credential
-// read from env (a secret binding), never hard-coded.
+// Provider-specific wake.  Placeholder shape only: the path and auth
+// header below are a generalised example -- verify both against your
+// provider's current API docs before use.  Call the resume/start API
+// for exactly this one machine, with the credential read from env (a
+// Worker secret binding), never hard-coded, never in a URL.  If the
+// env vars are unset this is Mode B (probe-only) and wakes nothing.
 async function wakeMachine(env, machine) {
   if (!env.PROVIDER_API_BASE || !env.PROVIDER_CREDENTIAL) {
     return { ok: false, reason: "provider_not_configured" };

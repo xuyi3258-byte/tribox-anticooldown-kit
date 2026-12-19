@@ -2,7 +2,11 @@
 
 免费云机器多机轮班防撞冷却工具包：让 2~5 台「闲置会暂停、连跑有上限、超限进冷却」的机器轮流值班，**永远不要同时冷却**。
 
-> 本仓库是通用原理与参考实现，所有机器 ID、域名、配置均为占位符（`machine-a`、`example.com`）。请勿把真实机器信息、密钥提交进任何仓库。
+> ## ⚠️ 先看清：这是通用框架 + 适配器示例，不是开箱即用的保活程序
+>
+> 本仓库提供的是**调度原理、Fail-Closed keeper 骨架、外部哨兵示例和极端模拟**，外加一个 InstaBox 形状的适配器示例（`examples/instabox_adapter.py`）。它**不能**复制下来就自动管理你的机器：部署前你必须①按平台最新 API 文档核对并接好适配器端点/字段，②给 keeper 找一个常驻位置（见下方放置选项表），③先影子模式（只记录决策、不执行）对照验证 1~2 周无分歧，再打开执行。跳过任何一步，都可能亲手制造本包要防的同时冷却事故。
+>
+> 所有机器 ID、域名、配置均为占位符（`machine-a`、`example.com`）。请勿把真实机器信息、密钥提交进任何仓库。
 
 ## 先说前提（不符合就别指望它救你）
 
@@ -16,6 +20,20 @@
 6. **先影子运行**：`keeper.plan()` 先只记录不执行，与真实状态对照 1~2 周无分歧再打开执行。直接上真实机器是最快的翻车方式。
 
 不符合上面任何一条，先解决前提，再谈轮班。
+
+### keeper 放哪里？（先拍板这个，再写代码）
+
+keeper 是唯一能 resume/suspend 的执行者，它自己必须相对常驻，且平台密钥只能存它所在的那一处。下表是常见选项的取舍，没有免费又完美的答案：
+
+| 放置位置 | 优点 | 代价 / 风险 |
+|---|---|---|
+| **外部常驻主机**（家里小主机、另一台常开实例、VPS） | 不受轮班机器冷却影响，调度最可靠；密钥只存这一处 | 多一台要维护的机器；家里断电/断网时 keeper 一起 down（哨兵只能兜底唤醒一台） |
+| **三机中的协调机** | 零新增成本，密钥不出机器组 | 协调机也要休息重置运行钟，它睡着/冷却时没人交班——必须接受「keeper 随协调机作息」的降级，或让值班机在协调机缺席时自接管（复杂度陡增）；三台全睡死时无人唤醒，只能靠哨兵 |
+| **GitHub Actions 定时任务** | 免费档够用、无需常驻进程 | 定时精度差（延迟几分钟到几十分钟都有可能），交班/预热窗口要放宽；平台密钥要存进仓库 Secrets，仓库被攻破 = 机器被接管；公开仓库跑私有调度，日志与配置要格外小心 |
+| **Cloudflare Worker（cron）** | 免费档 cron 精度较好、全球边缘常驻 | 平台密钥要放 Worker secret，等于把机器控制权托付给第三方平台；Worker 只能做轻量决策+API 调用，长任务/本地状态要另想办法；与哨兵同平台时故障域重叠，哨兵兜底意义打折 |
+| **自己的手机** | 零成本、随身 | 手机会关机/没网/被系统杀后台，只能当临时告警接收端，**不能**当 keeper 唯一宿主 |
+
+选定后还要定：keeper 停机超过多久算降级、降级时谁告警、密钥轮换怎么做。这三件事没定之前，不要打开 `execute()`。
 
 ## 问题背景
 
@@ -91,6 +109,8 @@
 
 ## 模拟结果（节选，全文见 sim/RESULTS.md）
 
+> **数字性质先说清**：下表是作者在自设故障模型下跑出的**模拟结果**（固定随机种子、可复现），不是任何平台的真实运行数据，更不是可用性承诺 / SLA。你的平台规则、故障率、流量形态不同，结果就会不同；引用这些数字时请连同故障模型一起引用，不要只摘可用性百分比。
+
 固定种子集、每档 5×30 天逐分钟模拟：上限阶梯 120→240→480、冷却 60 分钟升档，注入随机外部唤醒、单机 down 12 小时、每 7 天一次 90 分钟 API 故障（期间 keeper Fail-Closed）。
 
 极端场景（无爬虫）：
@@ -123,8 +143,10 @@ python3 sim/sim_n.py            # 约 12 秒, 结果写入 sim/RESULTS.md
 # 2. 复制配置, 把占位符换成你自己的机器 (密钥不要写进配置文件!)
 cp config.example.json config.json
 
-# 3. 实现 src/keeper.py 里 PlatformClient 接口 (对接你的平台 API)
-#    凭据只从环境变量读; API 失败必须抛错/返回未知, 不许猜状态
+# 3. 对接平台 API: InstaBox 形状的平台可从 examples/instabox_adapter.py
+#    改起 (端点/字段是泛化示例, 必须按平台最新文档逐项核对);
+#    其他平台实现 src/keeper.py 里 PlatformClient 接口。
+#    凭据/机器 ID/API 地址只从环境变量读; API 失败必须抛错/返回未知, 不许猜状态
 
 # 4. 先影子运行 1~2 周: keeper.plan() 只记录「本会做什么」, 不执行
 #    与真实状态对照无分歧后, 再打开 execute()
@@ -136,7 +158,7 @@ cp config.example.json config.json
 
 协调机部署窗口：协调机永远不当值班机，所以「等它值班时补 pending」的规则对它不成立，pending 会永远卡住。协调机的部署/重活改走 `coordinator_deploy_window()`：只在班次中间的安全窗执行（离上次交班和下次交班都至少 `guard_minutes`，示例 45 分钟；有效班长被 PAD 压到 105 分钟时窗口只剩第 45–60 分钟），状态未知/冷却/down 或 API 不明时一律等（Fail-Closed）；协调机处于 suspended 时，窗口内 resume 它就是计划内的刷新窗，不算探活。若有效班长 ≤ 2×guard，窗口不存在——要么调小 guard，要么等上限升档后拉长班次，不要硬闯交班点。
 
-哨兵（`sentinel/worker.js`）是可选的最后兜底：部署到 Cloudflare Workers，绑定 KV 命名空间 `SENTINEL_KV`，用 secret 绑定设置 `SENTINEL_TOKEN`（及平台凭据），把机器表换成你的占位配置。它的规矩：KV 与 Cache 两份状态取较新的一份；**所有角色**（含协调机）都受保护、只探值班机；平台状态说 down 时先查 health 再决定是否唤醒（状态可能滞后）；冷启动容忍 + 连续失败阈值后最多唤醒一台；fence 超上限拒绝；公开端点限流，token 只走 `X-Sentinel-Token` 请求头，URL 里带 token 直接拒绝（URL 会进日志）。
+哨兵（`sentinel/worker.js`）是可选的最后兜底，二选一：**A 唤醒版**——自己实现 `wakeMachine()` 对接平台 API，平台凭据只放 Worker secret（接受「Worker 被攻破 = 机器被接管」的风险，凭据尽量收窄权限）；**B 无密钥仅探活版**——不设置平台凭据，哨兵只能观察值班机、记录状态，唤醒交给外部 keeper/告警通道。部署到 Cloudflare Workers，绑定 KV 命名空间 `SENTINEL_KV`，用 secret 绑定设置 `SENTINEL_TOKEN`，把机器表换成你的占位配置。它的规矩：KV 与 Cache 两份状态取较新的一份；**所有角色**（含协调机）都受保护、只探值班机；平台状态说 down 时先查 health 再决定是否唤醒（状态可能滞后）；冷启动容忍 + 连续失败阈值后最多唤醒一台；fence 超上限拒绝；公开端点限流，token 只走 `X-Sentinel-Token` 请求头，URL 里带 token 直接拒绝（URL 会进日志）。
 
 ## 配置说明
 
@@ -182,7 +204,8 @@ tribox 是这套原理的目标架构形态：三机分工（值班 / 协调 / �
 config.example.json   配置占位示例
 src/scheduler.py      调度核心: 轮班/相位/eff duty/may_touch/fencing/pending 队列
 src/keeper.py         Fail-Closed keeper 骨架 + heartbeat 防假活
-sentinel/worker.js    外部哨兵通用版 (Cloudflare Workers 风格)
+examples/instabox_adapter.py  InstaBox 形状适配器示例 (env 配置, 部署前按平台文档核对)
+sentinel/worker.js    外部哨兵通用版 (Cloudflare Workers 风格, 唤醒版/仅探活版二选一)
 sim/sim_n.py          N=2/3/4/5 极端模拟 (种子固定可复现)
 sim/RESULTS.md        模拟结果表与解读
 tests/                单元测试 (python -m unittest discover -s tests)
