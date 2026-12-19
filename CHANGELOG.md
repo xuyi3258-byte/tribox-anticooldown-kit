@@ -3,6 +3,19 @@
 本项目直接接管线上机器的启停，请不要盲目跟 `main` 最新提交：用 tag 版本，
 升级前看本文件里标注的破坏性变更（调度算法 / 配置字段变化会明确写出）。
 
+## Unreleased
+
+- Gemini 代码级审查修复：哨兵 `lastHeartbeatAt` 与 cron `updatedAt` 拆分
+  （陈旧判定不再被 cron 自刷新掩盖）、heartbeat `seq` 强制非负整数且
+  同 fence 全局单调（防跨 dutyId 重放回滚）、唤醒冷却成功失败都约束、
+  健康探活要求 JSON `ok:true` 且不跟随重定向、wake base/id/幂等头校验、
+  KV 回写前重读防 lost-update、限流按过期淘汰、token 定长哈希比对；
+  适配器移除歧义状态别名（idle/stopped/offline 改为 unknown）、占位符
+  精确匹配、base URL 结构校验、timeout 有限性、Retry-After HTTP-date、
+  响应字节上限、单逻辑调用 deadline 预算。README 新增哨兵定位与
+  跨文件契约表。**破坏性**：哨兵心跳 `seq` 现在必填非负整数；
+  `/health` 必须返回 JSON `{"ok": true}` 才算健康。
+
 ## v0.1.0
 
 首个带 tag 的版本。此前的主要演进（按时间顺序，细节见 git 历史）：

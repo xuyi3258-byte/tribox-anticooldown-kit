@@ -323,5 +323,36 @@ class MultiAccountTests(unittest.TestCase):
             self.assertNotIsInstance(legacy, MultiAccountAdapter)
 
 
+class GeminiReviewTests(unittest.TestCase):
+    def test_ambiguous_state_words_are_unknown(self):
+        for word in ("idle", "stopped", "offline"):
+            with self.assertRaises(PlatformUnknownError):
+                InstaBoxAdapter._extract_state({"status": word}, "machine-a")
+
+    def test_placeholder_substring_does_not_kill_real_key(self):
+        a = InstaBoxAdapter(api_base="https://api.invalid",
+                            api_key="sk-xxx-replace-123-not-real",
+                            opener=lambda *a, **k: None, sleep=lambda _s: None)
+        self.assertIsNotNone(a)
+        with self.assertRaises(PlatformUnknownError):
+            InstaBoxAdapter(api_base="https://api.invalid", api_key="changeme",
+                            opener=lambda *a, **k: None, sleep=lambda _s: None)
+
+    def test_base_with_query_or_userinfo_rejected_and_nan_timeout(self):
+        for base in ("https://api.invalid/?x=1", "https://u:p@api.invalid", "https://api.invalid/#f"):
+            with self.assertRaises(PlatformUnknownError):
+                InstaBoxAdapter(api_base=base, api_key="k-not-real",
+                                opener=lambda *a, **k: None, sleep=lambda _s: None)
+        with self.assertRaises(PlatformUnknownError):
+            InstaBoxAdapter(api_base="https://api.invalid", api_key="k-not-real",
+                            timeout_seconds=float("nan"),
+                            opener=lambda *a, **k: None, sleep=lambda _s: None)
+
+    def test_retry_after_http_date(self):
+        import email.utils, time as _t
+        from instabox_adapter import _retry_after_seconds
+        future = email.utils.formatdate(_t.time() + 10, usegmt=True)
+        self.assertTrue(0 < _retry_after_seconds({"Retry-After": future}) <= 30)
+
 if __name__ == "__main__":
     unittest.main()

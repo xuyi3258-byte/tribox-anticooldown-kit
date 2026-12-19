@@ -162,10 +162,55 @@ test("stale heartbeat: sentinel probes nothing", async () => {
   const calls = stubFetch(async () => new Response("down", { status: 503 }));
   await heartbeat(env, { dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq: 1, dutyResumedAt: 1 });
   const state = store.get("sentinel-state-v1");
-  state.updatedAt = Date.now() - 20 * 60 * 1000;
+  state.lastHeartbeatAt = Date.now() - 20 * 60 * 1000;
   store.set("sentinel-state-v1", state);
   const result = await tick(env);
   assert.equal(result.reason, "heartbeat_stale");
   assert.equal(calls.length, 0);
   assert.equal(store.get("sentinel-state-v1").needsWake, true);
+});
+
+test("cron refresh of updatedAt does not mask stale heartbeat", async () => {
+  const { env, store } = makeEnv({ SENTINEL_MODE: "probe_only" });
+  const calls = stubFetch(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+  await heartbeat(env, { dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq: 1 });
+  const state = store.get("sentinel-state-v1");
+  state.lastHeartbeatAt = Date.now() - 20 * 60 * 1000;
+  state.updatedAt = Date.now(); // cron kept touching it
+  store.set("sentinel-state-v1", state);
+  const result = await tick(env);
+  assert.equal(result.reason, "heartbeat_stale");
+  assert.equal(calls.length, 0);
+});
+
+test("seq must be non-negative integer; replay across dutyId rejected", async () => {
+  const { env } = makeEnv({ SENTINEL_MODE: "probe_only" });
+  const post = (body) => worker.fetch(new Request("https://sentinel.invalid/heartbeat", {
+    method: "POST", headers: { "x-sentinel-token": "test-token-not-real" },
+    body: JSON.stringify(body) }), env);
+  for (const seq of [undefined, null, 1.5, "2", -1]) {
+    assert.equal((await post({ dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq })).status, 400, String(seq));
+  }
+  await heartbeat(env, { dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq: 5 });
+  // Old packet naming the OTHER duty machine must not roll back.
+  assert.equal((await post({ dutyId: "machine-b", nextDutyId: "machine-a", fence: 1, seq: 3 })).status, 409);
+  assert.equal((await post({ dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq: 6, platformStatus: "bogus" })).status, 400);
+});
+
+test("successful wake still bound by retry cooldown; health needs ok body", async () => {
+  const { env, store } = makeEnv({ SENTINEL_MODE: "wake",
+    PROVIDER_API_BASE: "https://api.invalid", PROVIDER_CREDENTIAL_B: "key-b-not-real" });
+  // 200 HTML sleep page is NOT healthy.
+  const calls = stubFetch(async (url) => url.endsWith("/health")
+    ? new Response("<html>sleeping</html>", { status: 200 })
+    : new Response("{}", { status: 200 }));
+  await heartbeat(env, { dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq: 1, dutyResumedAt: 1 });
+  await tick(env); await tick(env);
+  let result = await tick(env);
+  assert.equal(result.ok, true);
+  const wakes = () => calls.filter((c) => c.url.includes("/resume")).length;
+  assert.equal(wakes(), 1);
+  result = await tick(env); // immediately again: cooldown binds despite success
+  assert.equal(result.reason, "wake_retry_cooldown");
+  assert.equal(wakes(), 1);
 });

@@ -243,6 +243,26 @@ python3 examples/instabox_adapter.py  # 只读冒烟: 打印每台状态, 不唤
 
 哨兵（`sentinel/worker.js`）是可选的最后兜底，用 `SENTINEL_MODE` 显式二选一：**A 唤醒版（`SENTINEL_MODE=wake`）**——自己实现 `wakeMachine()` 对接平台 API（示例端点同样未经真实 API 验证，按上文只读验证流程走），平台凭据只放 Worker secret；三账号结构下要按账号各绑一把（`PROVIDER_CREDENTIAL_A/B/C`，与机器表里的 `account` 标签对应），某账号没绑凭据时绝不拿其他账号的 key 顶替——一把 key 唤醒不了别人账号的机器，硬试只会 401。接受「Worker 被攻破 = 全部机器被接管」的风险，凭据尽量收窄权限；三账号场景更推荐 B 版，别把三把平台 key 放在第三方 Worker 里；**B 无密钥仅探活版（`SENTINEL_MODE=probe_only`，推荐默认）**——不设置平台凭据，哨兵只观察值班机、记录状态，值班机持续联系不上时在状态里置 `needsWake`（`/status` 可查），唤醒交给外部 keeper/告警通道；即使误绑了凭据，`probe_only` 也拒绝使用。`SENTINEL_MODE` 不设时默认 `probe_only`（最小权限：只绑凭据不会悄悄激活唤醒，必须显式设 `wake`），写了别的值一律 Fail-Closed 不唤醒；唤醒失败有 10 分钟重试冷却，不会拿 cron 锤平台 API。部署到 Cloudflare Workers，绑定 KV 命名空间 `SENTINEL_KV`，用 secret 绑定设置 `SENTINEL_TOKEN`，把机器表换成你的占位配置。它的规矩：KV 与 Cache 两份状态取较新的一份；**所有角色**（含协调机）都受保护、只探值班机；平台状态说 down 时先查 health 再决定是否唤醒（状态可能滞后）；冷启动容忍 + 连续失败阈值后最多唤醒一台；fence 超上限拒绝；公开端点限流，token 只走 `X-Sentinel-Token` 请求头，URL 里带 token 直接拒绝（URL 会进日志）。
 
+### 哨兵定位与跨文件契约（别把两个示例当同一平台）
+
+**哨兵只处理一种情况**：keeper 活着、心跳新鲜，但它声明的值班机联系不上（wake 版唤醒指定替补一台；probe_only 版置 `needsWake` 告警）。**心跳停了（keeper 死了）时哨兵什么都不探、什么都不唤醒**，只置 `needsWake`/`heartbeat_stale`——因为值班指派已不可信，点名的机器可能正在休息，探它就是亲手对齐运行钟。所以哨兵**不是**「无 keeper 兜底复活轮班」的工具；必须另配 keeper 存活告警（盯 `/status` 的 `needsWake` + `lastHeartbeatAt` 年龄），由告警去重启 keeper。陈旧判定只看 `lastHeartbeatAt`（仅 `POST /heartbeat` 更新），cron 自己的 `updatedAt` 刷新不算心跳。
+
+适配器示例与哨兵示例是**两个独立的形状示例**，默认假设并不一致，接真实平台时以你核实过的那一套为准并统一两边：
+
+| 契约项 | `examples/instabox_adapter.py` | `sentinel/worker.js` wakeMachine |
+|---|---|---|
+| resume 路径 | `POST {base}/v1/machines/{id}/resume` | `POST {base}/machines/{id}/resume` |
+| 鉴权头 | `X-API-Key` | `Authorization: Bearer` |
+| body | `{}` + `Content-Type: application/json` | 同左 |
+| 幂等头 | `Idempotency-Key`（每逻辑动作一个、重试复用） | `Idempotency-Key`（每唤醒冷却窗一个） |
+| id 编码 | `quote(safe="")` | `encodeURIComponent` |
+| 重定向 | 拒绝（不跟随） | `redirect:"manual"`，只认 2xx |
+| base 校验 | https、无 userinfo/query/fragment | 同左，去尾斜杠 |
+
+keeper 内部 `Heartbeat`（`src/keeper.py`，机器存活证明：`machine_id/boot_id/seq/monotonic_ts/wall_ts/fence_token`）与哨兵 `POST /heartbeat`（值班指派：`dutyId/nextDutyId/fence/seq/platformStatus/dutyResumedAt`）是**两条不同的通道**，字段不通用。映射关系：哨兵的 `fence` = keeper 当前任期的 `fence_token`；哨兵的 `seq` 是 **keeper 全局单调序号**（整个轮班一个计数器、每次发心跳 +1，必须是非负整数，同 fence 内严格递增，与 dutyId 无关），不是内部 Heartbeat 的每机 seq。发哨兵心跳的胶水代码由部署者写：每次 keeper tick 成功后 POST 一次。
+
+KV 无 CAS 的根本解是单写者强一致存储（如 Durable Objects）；示例用「回写前重读、版本变了放弃本 tick」把 lost-update 降为漏一轮，不冒充强一致。
+
 ### 影子运行量化验收（「无分歧」要能数出来）
 
 影子期每天把 keeper 的决策日志与平台真实状态对照，达标才打开 `execute()`：

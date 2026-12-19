@@ -89,28 +89,59 @@ KNOWN_STATES = ("running", "suspended", "cooldown", "down")
 # Provider status strings -> keeper states.  Extend only with values
 # you have verified in the provider's docs / real responses; anything
 # unmapped raises instead of guessing.
+# WARNING -- verify every alias against YOUR provider's real
+# responses before use.  Ambiguous words are deliberately NOT
+# mapped: "idle" can mean running-but-quiet on one platform and
+# idle-paused on another; "stopped"/"offline" can mean suspended
+# (resumable, clock preserved) or down (gone).  Guessing wrong
+# here wakes resting machines or strands duty ones, so unmapped
+# values raise (unknown) instead.  (Reference deployment this kit
+# was extracted from: the platform reports state "running" vs
+# not-running, a separate desiredState "suspended" for manual
+# suspend, and a cooldown-until timestamp -- there is no "idle"
+# state word at all.)
 _STATE_ALIASES = {
     "running": "running",
     "active": "running",
     "suspended": "suspended",
     "paused": "suspended",
-    "idle": "suspended",
     "idle_paused": "suspended",
     "cooldown": "cooldown",
     "cooling_down": "cooldown",
     "down": "down",
-    "stopped": "down",
-    "offline": "down",
 }
 
-_PLACEHOLDER_MARKERS = ("example.com", "replace", "your-", "changeme", "xxx")
+# Exact placeholder values only.  Substring matching false-kills
+# real keys/ids that merely contain e.g. "xxx" or "replace".
+_PLACEHOLDER_VALUES = frozenset({
+    "example.com", "https://api.example.com", "replace-me",
+    "your-api-key", "your-machine-id", "changeme", "xxx",
+    "placeholder", "todo",
+})
+
+
+def _is_placeholder(value: str) -> bool:
+    return value.strip().lower() in _PLACEHOLDER_VALUES
 
 
 def _retry_after_seconds(headers: Any) -> float:
     try:
         value = headers.get("Retry-After") if headers else None
-        return min(max(float(value), 0.0), 30.0) if value else 0.0
-    except (TypeError, ValueError):
+        if not value:
+            return 0.0
+        try:
+            return min(max(float(value), 0.0), 30.0)
+        except (TypeError, ValueError):
+            pass
+        # HTTP-date form: "Wed, 21 Oct 2015 07:28:00 GMT"
+        import email.utils
+        when = email.utils.parsedate_to_datetime(str(value))
+        if when is None:
+            return 0.0
+        import datetime
+        delta = when.timestamp() - time.time()
+        return min(max(delta, 0.0), 30.0)
+    except Exception:
         return 0.0
 
 
@@ -124,8 +155,7 @@ def _require_env(name: str) -> str:
         raise PlatformUnknownError(
             f"{name} is not set; refusing to guess (fail-closed)"
         )
-    lowered = value.lower()
-    if any(marker in lowered for marker in _PLACEHOLDER_MARKERS):
+    if _is_placeholder(value):
         raise PlatformUnknownError(
             f"{name} still contains a placeholder value; refusing to run"
         )
@@ -177,12 +207,17 @@ class InstaBoxAdapter:
     ) -> None:
         # Explicit arguments win (tests); otherwise environment only.
         self._base = (api_base or _require_env("INSTABOX_API_BASE")).rstrip("/")
-        if not self._base.startswith("https://"):
-            raise PlatformUnknownError("INSTABOX_API_BASE must be https://")
-        if any(m in self._base.lower() for m in _PLACEHOLDER_MARKERS):
+        _parts = urllib.parse.urlsplit(self._base)
+        if (_parts.scheme != "https" or not _parts.hostname
+                or _parts.username or _parts.password
+                or _parts.query or _parts.fragment):
+            raise PlatformUnknownError(
+                "INSTABOX_API_BASE must be https://host[/path] with no "
+                "userinfo/query/fragment (fail-closed)")
+        if _is_placeholder(self._base):
             raise PlatformUnknownError("api_base still contains a placeholder")
         self._api_key = api_key or _require_env("INSTABOX_API_KEY")
-        if any(m in self._api_key.lower() for m in _PLACEHOLDER_MARKERS):
+        if _is_placeholder(self._api_key):
             raise PlatformUnknownError("api_key still contains a placeholder")
         timeout = timeout_seconds
         if timeout is None:
@@ -190,6 +225,9 @@ class InstaBoxAdapter:
                 timeout = float(os.environ.get("INSTABOX_TIMEOUT_SECONDS", "10"))
             except ValueError as exc:
                 raise PlatformUnknownError("INSTABOX_TIMEOUT_SECONDS is not a number") from exc
+        import math
+        if not math.isfinite(timeout):
+            raise PlatformUnknownError("timeout must be finite (fail-closed)")
         self._timeout = min(max(timeout, 1.0), 30.0)
         attempts = max_attempts
         if attempts is None:
@@ -239,9 +277,19 @@ class InstaBoxAdapter:
         url = self._base + path
         last_error: Optional[Exception] = None
         retry_after = 0.0
+        # One logical call gets ONE deadline budget: worst case
+        # (3 attempts x 30s timeout + backoffs) must not blow
+        # through a handover window while the keeper waits.
+        deadline = time.monotonic() + min(self._timeout * 2 + 10.0, 45.0)
         for attempt in range(self._max_attempts):
             if attempt:
-                self._sleep(min(max(2.0 ** (attempt - 1), retry_after), 30.0))
+                wait = min(max(2.0 ** (attempt - 1), retry_after), 30.0)
+                if time.monotonic() + wait >= deadline:
+                    break
+                self._sleep(wait)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             request = urllib.request.Request(
                 url,
                 data=b"{}" if method == "POST" else None,
@@ -254,17 +302,31 @@ class InstaBoxAdapter:
                 if idempotency_key:
                     request.add_header("Idempotency-Key", idempotency_key)
             try:
-                with self._opener(request, timeout=self._timeout) as response:
+                with self._opener(request, timeout=min(self._timeout, remaining)) as response:
                     status = response.status
                     retry_after = _retry_after_seconds(getattr(response, 'headers', None))
                     raw = response.read(1_000_001)
+                    if isinstance(raw, bytes) and len(raw) > 1_000_000:
+                        raise PlatformUnknownError("response too large; state unknown")
                     body = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
-                    if len(body) > 1_000_000:
+                    if len(body.encode("utf-8", "replace")) > 1_000_000:
                         raise PlatformUnknownError("response too large; state unknown")
             except urllib.error.HTTPError as exc:
                 status = exc.code
                 retry_after = _retry_after_seconds(getattr(exc, 'headers', None))
-                body = exc.read(1_000_001).decode("utf-8", "replace") if exc.fp else ""
+                # Drain bounded + close; never log/echo the body
+                # (it may contain account details) -- status only.
+                try:
+                    if exc.fp:
+                        exc.read(65_536)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                body = ""
                 if status == 429 or status >= 500:
                     last_error = PlatformUnknownError(
                         f"{method} {path} -> HTTP {status} (transient)"

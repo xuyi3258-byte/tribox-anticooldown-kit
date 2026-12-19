@@ -68,6 +68,19 @@
 //
 // Either way the sentinel is a last resort, not the keeper: it cannot
 // run the rotation schedule, and it must never probe resting machines.
+//
+// Positioning (pick this consciously): this sentinel handles ONE case
+// -- the keeper is alive and heartbeating, but the duty machine it
+// named is unreachable (wake mode: wake the named standby once;
+// probe_only: raise needsWake for an alert channel).  If heartbeats
+// STOP (keeper dead), the duty assignment is untrusted -- the named
+// machine may now be resting -- so the sentinel probes NOTHING and
+// wakes NOTHING; it only raises needsWake / heartbeat_stale.  It is
+// therefore NOT a no-keeper fallback that resurrects a rotation by
+// itself: pair it with an independent keeper-liveness alert (watch
+// needsWake + heartbeat age via /status) whose job is to restart the
+// keeper.  Waking a machine on a stale assignment is exactly how
+// resting clocks get aligned.
 
 const MACHINES = [
   { id: "machine-a", account: "A", role: "service", baseUrl: "https://machine-a.example.com" },
@@ -117,18 +130,30 @@ function rateLimited(request) {
   const key = `${ip}:${minute}`;
   const count = (rateBuckets.get(key) || 0) + 1;
   rateBuckets.set(key, count);
-  if (rateBuckets.size > 10000) rateBuckets.clear();
+  if (rateBuckets.size > 10000) {
+    // Evict expired minute buckets only -- clearing everything would
+    // hand every abuser a fresh allowance at once.
+    for (const k of rateBuckets.keys()) {
+      if (!k.endsWith(`:${minute}`)) rateBuckets.delete(k);
+    }
+  }
   return count > RATE_LIMIT_PER_MINUTE;
 }
 
-function tokenOk(request, env) {
+async function tokenOk(request, env) {
   const presented = request.headers.get("x-sentinel-token") || "";
   const expected = env.SENTINEL_TOKEN || "";
-  if (!expected || presented.length !== expected.length) return false;
+  if (!expected) return false;
+  // Compare fixed-length SHA-256 digests so neither length nor
+  // prefix leaks through timing.
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(presented)),
+    crypto.subtle.digest("SHA-256", enc.encode(expected)),
+  ]);
+  const av = new Uint8Array(a), bv = new Uint8Array(b);
   let diff = 0;
-  for (let i = 0; i < expected.length; i++) {
-    diff |= presented.charCodeAt(i) ^ expected.charCodeAt(i);
-  }
+  for (let i = 0; i < av.length; i++) diff |= av[i] ^ bv[i];
   return diff === 0;
 }
 
@@ -177,10 +202,18 @@ function machineById(id) {
 // resting/coordinator machines.
 async function dutyHealthy(duty) {
   try {
+    // redirect:"manual": a platform sleep/landing page answering
+    // 302->200 must not count as the duty machine being healthy.
     const res = await fetch(duty.baseUrl + "/health", {
+      redirect: "manual",
       signal: AbortSignal.timeout(8000),
     });
-    return res.ok;
+    if (res.status < 200 || res.status >= 300) return false;
+    // A parked/sleep page can still answer 200 with HTML.  Require
+    // the machine's own health contract: JSON with ok === true
+    // (adapt to your service's health payload / custom header).
+    const body = await res.json().catch(() => null);
+    return Boolean(body) && body.ok === true;
   } catch (_) {
     return false;
   }
@@ -206,26 +239,73 @@ async function wakeMachine(env, machine) {
         : "provider_not_configured",
     };
   }
-  const res = await fetch(`${cred.base}/machines/${machine.id}/resume`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${cred.credential}` },
-    signal: AbortSignal.timeout(10000),
-  });
-  return { ok: res.ok, reason: `provider_status_${res.status}` };
+  let base;
+  try {
+    const u = new URL(cred.base);
+    if (u.protocol !== "https:" || u.username || u.password || u.search || u.hash) {
+      return { ok: false, reason: "provider_base_invalid" };
+    }
+    base = u.origin + u.pathname.replace(/\/+$/, "");
+  } catch (_) {
+    return { ok: false, reason: "provider_base_invalid" };
+  }
+  try {
+    // redirect:"manual" + 2xx-only: never let a redirect carry the
+    // Bearer credential to another host.
+    const res = await fetch(`${base}/machines/${encodeURIComponent(machine.id)}/resume`, {
+      method: "POST",
+      redirect: "manual",
+      headers: {
+        authorization: `Bearer ${cred.credential}`,
+        "content-type": "application/json",
+        // One key per wake attempt window; providers that honour it
+        // dedupe a retried resume (see contract table in README).
+        "idempotency-key": `sentinel-wake-${machine.id}-${Math.floor(Date.now() / WAKE_RETRY_COOLDOWN_MS)}`,
+      },
+      body: "{}",
+      signal: AbortSignal.timeout(10000),
+    });
+    return { ok: res.status >= 200 && res.status < 300, reason: `provider_status_${res.status}` };
+  } catch (_) {
+    return { ok: false, reason: "provider_fetch_error" };
+  }
+}
+
+// KV has no CAS: a heartbeat landing mid-tick must not be clobbered
+// by the tick's stale copy (lost update could resurrect an old duty
+// assignment).  Re-read before writing; if (fence, seq,
+// lastHeartbeatAt) moved, abandon this tick's write -- the next
+// cron tick re-evaluates from fresh state.  The fundamental fix is
+// a single-writer store (e.g. Durable Objects); see README.
+async function writeStateIfUnchanged(env, state, readVersion) {
+  const current = await readState(env);
+  const version = current
+    ? `${current.fence}:${current.seq || 0}:${current.lastHeartbeatAt || 0}`
+    : null;
+  if (version !== readVersion) return false;
+  const { _readVersion, ...persisted } = state;
+  persisted.updatedAt = Date.now();
+  await writeState(env, persisted);
+  return true;
 }
 
 async function scheduledTick(env) {
   const state = await readState(env);
   if (!state || !state.dutyId) return { action: "none", reason: "no_state" };
+  state._readVersion = `${state.fence}:${state.seq || 0}:${state.lastHeartbeatAt || 0}`;
   const duty = machineById(state.dutyId);
   if (!duty) return { action: "none", reason: "unknown_duty" };
   // A stale heartbeat means the duty assignment may have rotated:
   // probing the named machine could wake a now-resting machine.
   // Fail closed -- probe nothing, wake nothing, flag needsWake.
-  if (Date.now() - (state.updatedAt || 0) > HEARTBEAT_STALE_MS) {
+  // Staleness is judged ONLY by lastHeartbeatAt (set solely by
+  // POST /heartbeat).  updatedAt is refreshed by cron ticks
+  // themselves; using it here would make stale never trigger and
+  // the sentinel would probe a long-rotated duty assignment.
+  if (Date.now() - (state.lastHeartbeatAt || 0) > HEARTBEAT_STALE_MS) {
     if (!state.needsWake) {
       state.needsWake = true; state.lastWakeReason = "heartbeat_stale";
-      await writeState(env, state);
+      await writeStateIfUnchanged(env, state, state._readVersion);
     }
     return { action: "none", reason: "heartbeat_stale", needsWake: true };
   }
@@ -240,7 +320,7 @@ async function scheduledTick(env) {
       state.consecutiveFailures = 0;
       state.needsWake = false;
       state.updatedAt = Date.now();
-      await writeState(env, state);
+      await writeStateIfUnchanged(env, state, state._readVersion);
     }
     return { action: "none", reason: platformSaysDown ? "status_lag_health_ok" : "duty_healthy" };
   }
@@ -252,7 +332,7 @@ async function scheduledTick(env) {
   state.consecutiveFailures = (state.consecutiveFailures || 0) + 1;
   state.updatedAt = Date.now();
   if (sinceResume < COLD_START_TOLERANCE_MS || state.consecutiveFailures < FAILURE_THRESHOLD) {
-    await writeState(env, state);
+    await writeStateIfUnchanged(env, state, state._readVersion);
     return { action: "wait", reason: "cold_start_tolerance", failures: state.consecutiveFailures };
   }
 
@@ -263,17 +343,25 @@ async function scheduledTick(env) {
   if (!standby || standby.id === duty.id || standby.role !== "service") {
     state.needsWake = true;
     state.lastWakeReason = "no_standby_configured";
-    await writeState(env, state);
+    await writeStateIfUnchanged(env, state, state._readVersion);
     return { action: "none", reason: "no_standby_configured" };
   }
   // Bound failed wake attempts: a provider outage or rate limit must
   // not turn the cron into a hammer.  needsWake stays set meanwhile.
   const sinceAttempt = Date.now() - (state.lastWakeAttemptAt || 0);
-  if (state.needsWake && sinceAttempt < WAKE_RETRY_COOLDOWN_MS) {
-    await writeState(env, state);
+  // Cooldown binds after EVERY attempt, success included: a wake
+  // that "succeeded" but did not restore service must not be
+  // re-resumed every cron minute.
+  if (sinceAttempt < WAKE_RETRY_COOLDOWN_MS) {
+    await writeStateIfUnchanged(env, state, state._readVersion);
     return { action: "wait", reason: "wake_retry_cooldown", needsWake: true };
   }
-  const result = await wakeMachine(env, standby);
+  let result;
+  try {
+    result = await wakeMachine(env, standby);
+  } catch (_) {
+    result = { ok: false, reason: "wake_exception" };
+  }
   state.lastWakeAttemptAt = Date.now();
   state.lastWakeId = standby.id;
   state.lastWakeReason = result.reason;
@@ -289,7 +377,7 @@ async function scheduledTick(env) {
     // still unreachable and /status must keep saying so.
     state.needsWake = true;
   }
-  await writeState(env, state);
+  await writeStateIfUnchanged(env, state, state._readVersion);
   return { action: "wake_one", machine: standby.id, ...result };
 }
 
@@ -307,7 +395,7 @@ export default {
     if (url.searchParams.has("token")) {
       return new Response("token must be sent via header", { status: 400 });
     }
-    if (!tokenOk(request, env)) return new Response("unauthorized", { status: 401 });
+    if (!(await tokenOk(request, env))) return new Response("unauthorized", { status: 401 });
     if (rateLimited(request)) return new Response("rate limited", { status: 429 });
 
     if (url.pathname === "/heartbeat" && request.method === "POST") {
@@ -325,15 +413,30 @@ export default {
       if (!Number.isInteger(body.fence) || body.fence < 0 || body.fence > MAX_FENCE) {
         return new Response("fence out of range", { status: 400 });
       }
+      // seq is the keeper's GLOBAL monotonic heartbeat sequence
+      // (one counter for the whole rotation, not per machine).
+      // Missing/null/float/string/negative seq must not bypass
+      // replay protection by being coerced to 0.
+      if (!Number.isInteger(body.seq) || body.seq < 0) {
+        return new Response("seq must be a non-negative integer", { status: 400 });
+      }
+      const PLATFORM_STATUSES = ["running", "suspended", "cooldown", "down", "unknown"];
+      if (body.platformStatus != null &&
+          (typeof body.platformStatus !== "string" || body.platformStatus.length > 32 ||
+           !PLATFORM_STATUSES.includes(body.platformStatus))) {
+        return new Response("bad platformStatus", { status: 400 });
+      }
       const current = await readState(env);
       if (current && body.fence < current.fence) {
         return new Response("stale fence", { status: 409 });
       }
       // Same fence, older/equal seq = replayed heartbeat; accepting it
       // would roll duty assignment backwards.
+      // Same fence: seq must strictly advance GLOBALLY, whatever
+      // dutyId the packet claims -- otherwise a replayed packet
+      // naming a different duty machine rolls the assignment back.
       if (current && body.fence === current.fence &&
-          Number.isInteger(body.seq) && body.seq <= (current.seq || 0) &&
-          current.dutyId === body.dutyId) {
+          body.seq <= (current.seq || 0)) {
         return new Response("stale seq", { status: 409 });
       }
       // A duty change means the failure history belongs to the OLD
@@ -346,7 +449,7 @@ export default {
         dutyId: body.dutyId,
         nextDutyId: body.nextDutyId || null,
         fence: body.fence,
-        seq: Number.isInteger(body.seq) ? body.seq : 0,
+        seq: body.seq,
         platformStatus: body.platformStatus || "unknown",
         // Clamp to now: a keeper clock running ahead of the Worker
         // must not push dutyResumedAt into the future and stretch
@@ -356,9 +459,13 @@ export default {
           : (dutyChanged ? Date.now() : (current && current.dutyResumedAt) || 0),
         consecutiveFailures: dutyChanged ? 0 : (current ? current.consecutiveFailures || 0 : 0),
         needsWake: dutyChanged ? false : (current ? Boolean(current.needsWake) : false),
-        lastWakeAttemptAt: current ? current.lastWakeAttemptAt || 0 : 0,
-        lastWakeId: current ? current.lastWakeId || null : null,
-        lastWakeReason: current ? current.lastWakeReason || null : null,
+        // Wake bookkeeping belongs to the old duty's incident;
+        // carrying it across a handover would suppress (or
+        // misattribute) the new duty's first wake.
+        lastWakeAttemptAt: dutyChanged ? 0 : (current ? current.lastWakeAttemptAt || 0 : 0),
+        lastWakeId: dutyChanged ? null : (current ? current.lastWakeId || null : null),
+        lastWakeReason: dutyChanged ? null : (current ? current.lastWakeReason || null : null),
+        lastHeartbeatAt: Date.now(),
         updatedAt: Date.now(),
       };
       await writeState(env, state);
