@@ -173,6 +173,37 @@ def safe_window_minutes(shift_minutes: float, pad_minutes: float = 45.0) -> floa
     return max(0.0, float(shift_minutes) - 2.0 * float(pad_minutes))
 
 
+def coordinator_deploy_window(
+    minutes_into_shift: float,
+    eff_duty: float,
+    *,
+    guard_minutes: float = 45.0,
+    coordinator_state: Optional[str] = None,
+    api_ok: bool = True,
+) -> bool:
+    """Whether pending work for the coordinator machine may be applied now.
+
+    The coordinator never takes a duty shift, so the duty-window deploy
+    rule ("apply pending when the machine becomes duty") would leave its
+    pending items stuck forever.  Instead, coordinator deploys / heavy
+    jobs run only in the middle of a shift: at least ``guard_minutes``
+    after the last handover and at least ``guard_minutes`` before the
+    next one, so coordinator activity can never align with a handover
+    or wake a resting service machine.  Fail-Closed like everything
+    else: unknown API state, or a coordinator whose state is unknown /
+    cooldown / down, means wait.  A known-suspended coordinator may be
+    resumed inside this window (that resume is the scheduled refresh
+    window, not a probe); a running one is simply used.
+    """
+    if not api_ok:
+        return False
+    if coordinator_state not in ("running", "suspended"):
+        return False
+    if eff_duty <= 2.0 * guard_minutes:
+        return False
+    return guard_minutes <= minutes_into_shift <= eff_duty - guard_minutes
+
+
 def should_pad_handover(
     run_minutes: float,
     run_cap_minutes: float,

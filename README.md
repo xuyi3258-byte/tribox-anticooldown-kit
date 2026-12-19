@@ -121,6 +121,8 @@ cp config.example.json config.json
 #    交班后 5 分钟主动 suspend 旧值班机重置其运行钟
 ```
 
+协调机部署窗口：协调机永远不当值班机，所以「等它值班时补 pending」的规则对它不成立，pending 会永远卡住。协调机的部署/重活改走 `coordinator_deploy_window()`：只在班次中间的安全窗执行（离上次交班和下次交班都至少 `guard_minutes`，示例 45 分钟；有效班长被 PAD 压到 105 分钟时窗口只剩第 45–60 分钟），状态未知/冷却/down 或 API 不明时一律等（Fail-Closed）；协调机处于 suspended 时，窗口内 resume 它就是计划内的刷新窗，不算探活。若有效班长 ≤ 2×guard，窗口不存在——要么调小 guard，要么等上限升档后拉长班次，不要硬闯交班点。
+
 哨兵（`sentinel/worker.js`）是可选的最后兜底：部署到 Cloudflare Workers，绑定 KV 命名空间 `SENTINEL_KV`，用 secret 绑定设置 `SENTINEL_TOKEN`（及平台凭据），把机器表换成你的占位配置。它的规矩：KV 与 Cache 两份状态取较新的一份；**所有角色**（含协调机）都受保护、只探值班机；平台状态说 down 时先查 health 再决定是否唤醒（状态可能滞后）；冷启动容忍 + 连续失败阈值后最多唤醒一台；fence 超上限拒绝；公开端点限流，token 只走 `X-Sentinel-Token` 请求头，URL 里带 token 直接拒绝（URL 会进日志）。
 
 ## 配置说明

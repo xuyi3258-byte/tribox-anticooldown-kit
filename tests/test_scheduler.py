@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from scheduler import (  # noqa: E402
     FencingArbiter,
+    coordinator_deploy_window,
     PendingQueue,
     RefreshEpoch,
     eff_duty_minutes,
@@ -208,6 +209,26 @@ class FakeClient:
 
     def start(self, machine_id):
         self.calls.append(("start", machine_id))
+
+
+class CoordinatorWindowTests(unittest.TestCase):
+    def test_only_middle_of_shift(self):
+        # eff duty 105, guard 45 -> window is minutes 45..60 only.
+        self.assertFalse(coordinator_deploy_window(10, 105, coordinator_state="suspended"))
+        self.assertTrue(coordinator_deploy_window(50, 105, coordinator_state="suspended"))
+        self.assertTrue(coordinator_deploy_window(50, 105, coordinator_state="running"))
+        self.assertFalse(coordinator_deploy_window(90, 105, coordinator_state="running"))
+
+    def test_fail_closed_states(self):
+        self.assertFalse(coordinator_deploy_window(50, 105, coordinator_state=None))
+        self.assertFalse(coordinator_deploy_window(50, 105, coordinator_state="cooldown"))
+        self.assertFalse(coordinator_deploy_window(50, 105, coordinator_state="down"))
+        self.assertFalse(
+            coordinator_deploy_window(50, 105, coordinator_state="running", api_ok=False)
+        )
+
+    def test_no_window_when_guard_eats_shift(self):
+        self.assertFalse(coordinator_deploy_window(45, 90, coordinator_state="running"))
 
 
 class KeeperTests(unittest.TestCase):
