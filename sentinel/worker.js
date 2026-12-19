@@ -81,6 +81,7 @@ const FAILURE_THRESHOLD = 3; // consecutive failed probes before waking
 const RATE_LIMIT_PER_MINUTE = 30;
 const STATE_KEY = "sentinel-state-v1";
 const WAKE_RETRY_COOLDOWN_MS = 10 * 60 * 1000; // bound failed wake attempts
+const HEARTBEAT_STALE_MS = 15 * 60 * 1000; // duty assignment older than this is untrusted
 
 // Explicit mode switch (see header).  Unknown values fail closed.
 function sentinelMode(env) {
@@ -121,8 +122,14 @@ function rateLimited(request) {
 }
 
 function tokenOk(request, env) {
-  const presented = request.headers.get("x-sentinel-token");
-  return Boolean(env.SENTINEL_TOKEN) && presented === env.SENTINEL_TOKEN;
+  const presented = request.headers.get("x-sentinel-token") || "";
+  const expected = env.SENTINEL_TOKEN || "";
+  if (!expected || presented.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= presented.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 // State is kept in both KV (durable) and the Cache API (fast).  Read
@@ -212,6 +219,16 @@ async function scheduledTick(env) {
   if (!state || !state.dutyId) return { action: "none", reason: "no_state" };
   const duty = machineById(state.dutyId);
   if (!duty) return { action: "none", reason: "unknown_duty" };
+  // A stale heartbeat means the duty assignment may have rotated:
+  // probing the named machine could wake a now-resting machine.
+  // Fail closed -- probe nothing, wake nothing, flag needsWake.
+  if (Date.now() - (state.updatedAt || 0) > HEARTBEAT_STALE_MS) {
+    if (!state.needsWake) {
+      state.needsWake = true; state.lastWakeReason = "heartbeat_stale";
+      await writeState(env, state);
+    }
+    return { action: "none", reason: "heartbeat_stale", needsWake: true };
+  }
 
   // Platform says down/suspended?  Verify against the health endpoint
   // before believing it -- status can lag, and a needless wake aligns
@@ -241,7 +258,9 @@ async function scheduledTick(env) {
 
   // Wake at most one standby: the designated next duty, nothing else.
   const standby = machineById(state.nextDutyId);
-  if (!standby || standby.id === duty.id) {
+  // Only a service machine may be woken as cover -- never the
+  // coordinator (its clock must stay decoupled from service shifts).
+  if (!standby || standby.id === duty.id || standby.role !== "service") {
     state.needsWake = true;
     state.lastWakeReason = "no_standby_configured";
     await writeState(env, state);
@@ -259,7 +278,8 @@ async function scheduledTick(env) {
   state.lastWakeId = standby.id;
   state.lastWakeReason = result.reason;
   if (result.ok) {
-    state.consecutiveFailures = 0;
+    // Standby woke, but the duty machine is still unreachable:
+    // keep the failure count truthful in /status.
     state.needsWake = false;
     state.lastWakeAt = Date.now();
   } else {
@@ -292,8 +312,15 @@ export default {
 
     if (url.pathname === "/heartbeat" && request.method === "POST") {
       const body = await request.json().catch(() => null);
-      if (!body || !machineById(body.dutyId)) {
+      const dutyMachine = body && machineById(body.dutyId);
+      if (!dutyMachine || dutyMachine.role !== "service") {
         return new Response("bad heartbeat", { status: 400 });
+      }
+      if (body.nextDutyId != null) {
+        const next = machineById(body.nextDutyId);
+        if (!next || next.role !== "service" || next.id === body.dutyId) {
+          return new Response("bad nextDutyId", { status: 400 });
+        }
       }
       if (!Number.isInteger(body.fence) || body.fence < 0 || body.fence > MAX_FENCE) {
         return new Response("fence out of range", { status: 400 });
@@ -301,6 +328,13 @@ export default {
       const current = await readState(env);
       if (current && body.fence < current.fence) {
         return new Response("stale fence", { status: 409 });
+      }
+      // Same fence, older/equal seq = replayed heartbeat; accepting it
+      // would roll duty assignment backwards.
+      if (current && body.fence === current.fence &&
+          Number.isInteger(body.seq) && body.seq <= (current.seq || 0) &&
+          current.dutyId === body.dutyId) {
+        return new Response("stale seq", { status: 409 });
       }
       // A duty change means the failure history belongs to the OLD
       // duty machine.  Carrying consecutiveFailures/needsWake across

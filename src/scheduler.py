@@ -22,8 +22,11 @@ Core ideas
 
 from __future__ import annotations
 
+import copy
+import fcntl
 import json
 import os
+import threading
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -255,6 +258,23 @@ def may_touch(
     return 0.0 <= minutes_until_own_shift <= prewarm_minutes
 
 
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try: os.unlink(tmp_name)
+        except OSError: pass
+        raise
+    dir_fd = os.open(str(path.parent), os.O_DIRECTORY)
+    try: os.fsync(dir_fd)
+    finally: os.close(dir_fd)
+
+
 # ---------------------------------------------------------------------------
 # Refresh placement: 2 machines delegate to duty, >= 3 use coordinator
 # ---------------------------------------------------------------------------
@@ -302,23 +322,51 @@ class RefreshEpoch:
 
     current_epoch: int = 0
     owner: Optional[str] = None
+    state_path: Optional[str] = None
     _ran: set[tuple[int, str]] = field(default_factory=set)
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+
+    def __post_init__(self) -> None:
+        # Restart must not re-run a refresh: restore epoch/owner/ran-set
+        # when a state path is configured.  Corrupt state raises instead
+        # of silently resetting to epoch 0 (which would double-run).
+        if self.state_path and Path(self.state_path).exists():
+            data = json.loads(Path(self.state_path).read_text(encoding="utf-8"))
+            self.current_epoch = int(data["current_epoch"])
+            self.owner = data.get("owner")
+            self._ran = {(int(e), str(j)) for e, j in data.get("ran", [])}
+
+    def _persist(self) -> None:
+        if not self.state_path:
+            return
+        _atomic_write_json(Path(self.state_path), {
+            "current_epoch": self.current_epoch,
+            "owner": self.owner,
+            # Only the current epoch can ever run again; older entries
+            # are pruned so the set/file cannot grow without bound.
+            "ran": sorted([list(x) for x in self._ran if x[0] == self.current_epoch]),
+        })
 
     def begin_shift(self, owner: str) -> int:
-        self.current_epoch += 1
-        self.owner = owner
-        return self.current_epoch
+        with self._lock:
+            self.current_epoch += 1
+            self.owner = owner
+            self._ran = {x for x in self._ran if x[0] == self.current_epoch}
+            self._persist()
+            return self.current_epoch
 
     def should_run(self, machine_id: str, epoch: int, job: str) -> bool:
-        if epoch != self.current_epoch or machine_id != self.owner:
+        if isinstance(epoch, bool) or epoch != self.current_epoch or machine_id != self.owner:
             return False
         return (epoch, job) not in self._ran
 
     def mark_ran(self, machine_id: str, epoch: int, job: str) -> bool:
-        if not self.should_run(machine_id, epoch, job):
-            return False
-        self._ran.add((epoch, job))
-        return True
+        with self._lock:
+            if not self.should_run(machine_id, epoch, job):
+                return False
+            self._ran.add((epoch, job))
+            self._persist()
+            return True
 
 
 # ---------------------------------------------------------------------------
@@ -334,34 +382,85 @@ class FencingArbiter:
     than adopted (adopting it would lock out every legitimate actor).
     """
 
-    def __init__(self, max_fence: int = 1_000_000_000) -> None:
-        if max_fence < 1:
+    def __init__(self, max_fence: int = 1_000_000_000,
+                 state_path: str | Path | None = None) -> None:
+        if isinstance(max_fence, bool) or max_fence < 1:
             raise ValueError("max_fence must be positive")
         self.max_fence = max_fence
         self.current_token = 0
         self.current_holder: Optional[str] = None
+        # Persistence is what makes fencing survive a keeper restart:
+        # without it a restarted arbiter re-issues token 1 and a stale
+        # coordinator holding the old token 1 is accepted again.
+        self.state_path = Path(state_path) if state_path else None
+        self._lock = threading.RLock()
+        if self.state_path:
+            with self._locked():
+                self._reload_locked()
+
+    def _locked(self):
+        # Cross-process lock via a sibling lockfile (POSIX flock).
+        import contextlib
+        @contextlib.contextmanager
+        def cm():
+            if not self.state_path:
+                yield; return
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(self.state_path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX); yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+        return cm()
+
+    def _reload_locked(self) -> None:
+        if not self.state_path or not self.state_path.exists():
+            return
+        data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        token = data.get("current_token")
+        if isinstance(token, bool) or not isinstance(token, int) or not 0 <= token <= self.max_fence:
+            raise ValueError("corrupt fencing state; refusing to reset token")
+        if token > self.current_token:
+            self.current_token = token
+            self.current_holder = data.get("current_holder")
+
+    def _persist_locked(self) -> None:
+        if self.state_path:
+            _atomic_write_json(self.state_path, {
+                "current_token": self.current_token,
+                "current_holder": self.current_holder})
 
     def issue(self, holder: str) -> int:
-        if self.current_token >= self.max_fence:
-            raise RuntimeError("fencing token space exhausted; rotate the fleet epoch manually")
-        self.current_token += 1
-        self.current_holder = holder
-        return self.current_token
+        with self._lock, self._locked():
+            self._reload_locked()
+            if self.current_token >= self.max_fence:
+                raise RuntimeError("fencing token space exhausted; rotate the fleet epoch manually")
+            self.current_token += 1
+            self.current_holder = holder
+            self._persist_locked()
+            return self.current_token
 
     def accept(self, holder: str, token: int) -> bool:
         """True only for the current holder presenting the current token."""
-        if not isinstance(token, int) or token < 1 or token > self.max_fence:
+        if isinstance(token, bool) or not isinstance(token, int) or token < 1 or token > self.max_fence:
             return False
-        return token == self.current_token and holder == self.current_holder
+        with self._lock, self._locked():
+            self._reload_locked()
+            return token == self.current_token and holder == self.current_holder
 
     def observe(self, holder: str, token: int) -> bool:
         """Adopt a strictly newer token seen from a peer; reject stale
         or out-of-range tokens without changing state."""
-        if not isinstance(token, int) or token <= self.current_token or token > self.max_fence:
+        if isinstance(token, bool) or not isinstance(token, int) or token > self.max_fence:
             return False
-        self.current_token = token
-        self.current_holder = holder
-        return True
+        with self._lock, self._locked():
+            self._reload_locked()
+            if token <= self.current_token:
+                return False
+            self.current_token = token
+            self.current_holder = holder
+            self._persist_locked()
+            return True
 
 
 # ---------------------------------------------------------------------------
@@ -384,7 +483,9 @@ class PendingQueue:
       overwritten -- the isolated file stays available for forensics.
     """
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, keep_done: int = 100) -> None:
+        self.keep_done = max(0, keep_done)
+        self._lock = threading.RLock()
         self.path = Path(path)
         self.items: list[dict[str, Any]] = []
         self.isolated_corrupt_path: Optional[Path] = None
@@ -438,40 +539,66 @@ class PendingQueue:
             os.close(dir_fd)
 
     # -- queue operations ----------------------------------------------
+    def _locked(self):
+        import contextlib
+        @contextlib.contextmanager
+        def cm():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(self.path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX); yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
+        return cm()
+
+    def _reload_locked(self) -> None:
+        # Another process may have enqueued since we loaded; reloading
+        # under the lock prevents lost updates.  Corrupt files keep the
+        # isolate-and-restart behaviour of _load.
+        self._load()
+
+    def _prune_done_locked(self) -> None:
+        # Pending items are NEVER truncated; only finished history is
+        # bounded so the file cannot grow forever.
+        done = [i for i in self.items if i.get("status") == "done"]
+        if len(done) <= self.keep_done:
+            return
+        drop = {id(i) for i in done[: len(done) - self.keep_done]}
+        self.items = [i for i in self.items if id(i) not in drop]
+
     def enqueue(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Add an item for ``target``, superseding that target's
         still-pending items only.  Returns the stored item."""
-        kept: list[dict[str, Any]] = []
-        for item in self.items:
-            if item.get("target") == target and item.get("status") == "pending":
-                continue  # superseded
+        with self._lock, self._locked():
+            self._reload_locked()
+            kept = [i for i in self.items
+                    if not (i.get("target") == target and i.get("status") == "pending")]
+            item = {"id": uuid.uuid4().hex, "target": target,
+                    "payload": copy.deepcopy(payload), "status": "pending"}
             kept.append(item)
-        item = {
-            "id": uuid.uuid4().hex,
-            "target": target,
-            "payload": payload,
-            "status": "pending",
-        }
-        kept.append(item)
-        self.items = kept
-        self._save()
-        return item
+            self.items = kept
+            self._prune_done_locked()
+            self._save()
+            return copy.deepcopy(item)
 
     def pending(self, target: Optional[str] = None) -> list[dict[str, Any]]:
-        return [
-            item
-            for item in self.items
-            if item.get("status") == "pending"
-            and (target is None or item.get("target") == target)
-        ]
+        with self._lock, self._locked():
+            self._reload_locked()
+            return copy.deepcopy([
+                item for item in self.items
+                if item.get("status") == "pending"
+                and (target is None or item.get("target") == target)])
 
     def mark_done(self, item_id: str) -> bool:
-        for item in self.items:
-            if item.get("id") == item_id and item.get("status") == "pending":
-                item["status"] = "done"
-                self._save()
-                return True
-        return False
+        with self._lock, self._locked():
+            self._reload_locked()
+            for item in self.items:
+                if item.get("id") == item_id and item.get("status") == "pending":
+                    item["status"] = "done"
+                    self._prune_done_locked()
+                    self._save()
+                    return True
+            return False
 
     def __len__(self) -> int:
         return len(self.items)

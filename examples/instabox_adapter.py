@@ -106,6 +106,14 @@ _STATE_ALIASES = {
 _PLACEHOLDER_MARKERS = ("example.com", "replace", "your-", "changeme", "xxx")
 
 
+def _retry_after_seconds(headers: Any) -> float:
+    try:
+        value = headers.get("Retry-After") if headers else None
+        return min(max(float(value), 0.0), 30.0) if value else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 class PlatformUnknownError(RuntimeError):
     """Platform state is unknown; the keeper must touch nothing."""
 
@@ -171,14 +179,24 @@ class InstaBoxAdapter:
         self._base = (api_base or _require_env("INSTABOX_API_BASE")).rstrip("/")
         if not self._base.startswith("https://"):
             raise PlatformUnknownError("INSTABOX_API_BASE must be https://")
+        if any(m in self._base.lower() for m in _PLACEHOLDER_MARKERS):
+            raise PlatformUnknownError("api_base still contains a placeholder")
         self._api_key = api_key or _require_env("INSTABOX_API_KEY")
+        if any(m in self._api_key.lower() for m in _PLACEHOLDER_MARKERS):
+            raise PlatformUnknownError("api_key still contains a placeholder")
         timeout = timeout_seconds
         if timeout is None:
-            timeout = float(os.environ.get("INSTABOX_TIMEOUT_SECONDS", "10"))
+            try:
+                timeout = float(os.environ.get("INSTABOX_TIMEOUT_SECONDS", "10"))
+            except ValueError as exc:
+                raise PlatformUnknownError("INSTABOX_TIMEOUT_SECONDS is not a number") from exc
         self._timeout = min(max(timeout, 1.0), 30.0)
         attempts = max_attempts
         if attempts is None:
-            attempts = int(os.environ.get("INSTABOX_MAX_ATTEMPTS", "3"))
+            try:
+                attempts = int(os.environ.get("INSTABOX_MAX_ATTEMPTS", "3"))
+            except ValueError as exc:
+                raise PlatformUnknownError("INSTABOX_MAX_ATTEMPTS is not an integer") from exc
         # Hard cap: a keeper tick must never spin retrying while the
         # duty machine burns its run cap.
         self._max_attempts = min(max(attempts, 1), 3)
@@ -220,9 +238,10 @@ class InstaBoxAdapter:
         """One logical API call with bounded retries; raises on unknown."""
         url = self._base + path
         last_error: Optional[Exception] = None
+        retry_after = 0.0
         for attempt in range(self._max_attempts):
             if attempt:
-                self._sleep(min(2.0 ** (attempt - 1), 4.0))
+                self._sleep(min(max(2.0 ** (attempt - 1), retry_after), 30.0))
             request = urllib.request.Request(
                 url,
                 data=b"{}" if method == "POST" else None,
@@ -237,10 +256,15 @@ class InstaBoxAdapter:
             try:
                 with self._opener(request, timeout=self._timeout) as response:
                     status = response.status
-                    body = response.read().decode("utf-8", "replace")
+                    retry_after = _retry_after_seconds(getattr(response, 'headers', None))
+                    raw = response.read(1_000_001)
+                    body = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+                    if len(body) > 1_000_000:
+                        raise PlatformUnknownError("response too large; state unknown")
             except urllib.error.HTTPError as exc:
                 status = exc.code
-                body = exc.read().decode("utf-8", "replace") if exc.fp else ""
+                retry_after = _retry_after_seconds(getattr(exc, 'headers', None))
+                body = exc.read(1_000_001).decode("utf-8", "replace") if exc.fp else ""
                 if status == 429 or status >= 500:
                     last_error = PlatformUnknownError(
                         f"{method} {path} -> HTTP {status} (transient)"
@@ -301,10 +325,17 @@ class InstaBoxAdapter:
             raise PlatformUnknownError(
                 f"unexpected payload shape for {machine_id}; state unknown"
             )
+        # If the payload names a different machine, it is not evidence
+        # about this one (cache mix-up / wrong account): unknown.
+        for id_field in ("id", "machine_id", "machineId"):
+            named = node.get(id_field)
+            if isinstance(named, str) and named and named != machine_id:
+                raise PlatformUnknownError(
+                    f"payload is for {named!r}, not {machine_id!r}; state unknown")
         # A future cooldown-until timestamp outranks a stale status word.
         for field in ("cooldown_until", "cooldownUntil"):
             value = node.get(field)
-            if isinstance(value, (int, float)) and value > time.time():
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value > time.time():
                 return "cooldown"
         raw = None
         for field in ("status", "state", "phase"):

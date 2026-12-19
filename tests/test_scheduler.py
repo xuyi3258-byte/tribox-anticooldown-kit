@@ -152,7 +152,7 @@ class PendingQueueTests(unittest.TestCase):
     def test_atomic_write_no_tmp_leftovers(self):
         q = PendingQueue(self.path)
         q.enqueue("machine-a", {"v": 1})
-        leftovers = [p.name for p in Path(self.tmp.name).iterdir() if p.name != "pending.json"]
+        leftovers = [p.name for p in Path(self.tmp.name).iterdir() if p.name not in ("pending.json", "pending.json.lock")]  # lockfile is intentional
         self.assertEqual(leftovers, [])
         self.assertEqual(json.loads(self.path.read_text())[0]["target"], "machine-a")
 

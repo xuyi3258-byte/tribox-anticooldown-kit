@@ -221,6 +221,21 @@ python3 examples/instabox_adapter.py  # 只读冒烟: 打印每台状态, 不唤
 - **Fail-Closed 的代价**：API 故障期间交班会推迟，值班机可能撞上限冷却、出现不可用窗口（模拟里这正是主要不可用来源）。这是用可用性换「绝不亲手制造双机对齐」。如果你把这里改成 Fail-Open，等于把本包要防的事故请回来。
 - **先影子运行再执行**：`keeper.plan()` 是纯函数，先只记录不执行，对照 1~2 周无分歧再打开 `execute()`。直接上真实机器是最快的翻车方式。
 
+## 验收清单对照（P0/P1/P2）
+
+| 优先级 | 项 | 状态 |
+|---|---|---|
+| P0 | 三账号适配器 / 机器-账号映射 / 跨账号拒绝 | ✅ `examples/instabox_adapter.py`，有隔离测试 |
+| P0 | 429/409/5xx 分类 | ✅ 429/5xx 有界重试（尊重 Retry-After）、409 等 4xx 立即抛错不盲重试 |
+| P1 | Keeper 重启持久化 | ✅ 给 `Keeper(state_path=...)`、`FencingArbiter(state_path=...)`、`RefreshEpoch(state_path=...)` 配状态文件（原子写）；不配则状态只在内存，重启会丢——生产必须配 |
+| P1 | Fencing 旧令拒绝 | ✅ 持久化令牌跨重启单调递增，旧 holder 执行被拒；哨兵拒绝旧 fence/旧 seq |
+| P1 | 重复执行幂等 | ✅ plan/execute 去重、`execute(tick_id=...)` 同 tick 重跑无操作、适配器幂等键；残余 at-least-once 窗口见 keeper 文档 |
+| P1 | Sentinel 无密钥 | ✅ 默认 `probe_only`，只探值班机，心跳过期不探不唤醒，协调机不能被当值班/接班唤醒 |
+| P2 | 影子运行 1~2 周 | ⚠️ 流程要求，代码无法替你完成 |
+| P2 | 回滚 | ⚠️ 保留影子开关与上一版配置/状态文件备份；切换前先备份 keeper/fence/epoch 状态，异常先关 `execute()` 回影子模式，不要删状态文件（删了令牌会重置） |
+
+并发说明：pending 队列、fencing、epoch、keeper 执行均有进程内锁；队列与 fencing 另有跨进程文件锁（POSIX flock）。哨兵的 KV 无 CAS，cron 与心跳并发写靠 fence/seq 取新，极端竞态下以 Fail-Closed 为准（心跳过期即不动作）。
+
 ## 已知残余 / 物理极限
 
 这些是调度器从外部解决不了的，写明是为了不给你虚假的安全感：

@@ -26,12 +26,15 @@ first, and shadow-run before trusting it with real machines.
 
 from __future__ import annotations
 
+import json
+import threading
 import time
 import uuid
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Optional, Protocol
 
-from scheduler import may_touch  # when run from src/; adjust import to your layout
+from scheduler import FencingArbiter, _atomic_write_json, may_touch  # run from src/
 
 
 class PlatformClient(Protocol):
@@ -141,7 +144,32 @@ class Keeper:
 
     client: PlatformClient
     prewarm_minutes: float = 5.0
+    # Restart persistence: heartbeats + executed-tick ledger survive a
+    # keeper restart, so a replayed heartbeat / re-run tick after a
+    # crash is recognised instead of re-executed.  Corrupt state
+    # raises (fail-closed) rather than silently resetting.
+    state_path: Optional[str] = None
+    holder_id: str = "keeper"
+    arbiter: Optional[FencingArbiter] = None
+    fence_token: Optional[int] = None
     _last_heartbeat: dict[str, Heartbeat] = field(default_factory=dict)
+    _executed_ticks: list[str] = field(default_factory=list)
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.state_path and Path(self.state_path).exists():
+            data = json.loads(Path(self.state_path).read_text(encoding="utf-8"))
+            for mid, hb in data.get("heartbeats", {}).items():
+                self._last_heartbeat[mid] = Heartbeat(**hb)
+            self._executed_ticks = [str(x) for x in data.get("executed_ticks", [])][-200:]
+
+    def _persist(self) -> None:
+        if not self.state_path:
+            return
+        _atomic_write_json(Path(self.state_path), {
+            "heartbeats": {m: vars(h) for m, h in self._last_heartbeat.items()},
+            "executed_ticks": self._executed_ticks[-200:],
+        })
 
     def plan(
         self,
@@ -241,36 +269,80 @@ class Keeper:
 
         # Deliberately absent: probing, resuming or suspending resting
         # machines.  Resting machines are left alone to idle-pause.
+        # Dedupe: prewarm + cover + late-prewarm can all ask to resume
+        # the same machine in one tick; executing it 2-3 times is
+        # wasteful and, on providers without idempotency, unsafe.
+        seen: set[tuple[str, Optional[str]]] = set()
+        unique: list[KeeperDecision] = []
+        for d in decisions:
+            key = (d.action, d.machine_id)
+            if key not in seen:
+                seen.add(key); unique.append(d)
+        decisions = unique
         if not decisions:
             decisions.append(KeeperDecision("none", None, "nothing_due"))
         return decisions
 
-    def execute(self, decisions: list[KeeperDecision], *, api_ok: bool) -> list[str]:
-        """Execute decisions; refuses everything when ``api_ok`` is False."""
+    def execute(self, decisions: list[KeeperDecision], *, api_ok: bool,
+                tick_id: Optional[str] = None) -> list[str]:
+        """Execute decisions; refuses everything when ``api_ok`` is False.
+
+        Fencing: when an arbiter is configured, only the current
+        holder/token may execute -- a stale keeper that wakes up late
+        with an old token executes nothing.  Idempotency: pass a
+        stable ``tick_id`` per logical tick; re-running the same tick
+        (retry after a crash) is a no-op.  Note the residual
+        at-least-once window: a crash after the provider applied an
+        action but before the ledger persisted can re-apply it, which
+        is why resume/suspend must be state-checked by the caller /
+        provider idempotency keys used where available.
+        """
         done: list[str] = []
         if not api_ok:
             return done
-        for d in decisions:
-            if d.machine_id is None or d.action == "none":
-                continue
-            if d.action == "resume":
-                self.client.resume(d.machine_id)
-            elif d.action == "suspend":
-                self.client.suspend(d.machine_id)
-            elif d.action == "probe":
-                # Probing = reading state through the API, not hitting
-                # the machine's public URL (which would wake it).
-                self.client.get_state(d.machine_id)
-            else:  # pragma: no cover - defensive
-                continue
-            done.append(f"{d.action}:{d.machine_id}:{d.reason}")
+        with self._lock:
+            if self.arbiter is not None:
+                if self.fence_token is None or not self.arbiter.accept(
+                        self.holder_id, self.fence_token):
+                    return done  # stale coordinator: touch nothing
+            if tick_id is not None and tick_id in self._executed_ticks:
+                return done
+            # dedupe again at execution (callers may hand-build lists)
+            seen: set[tuple[str, Optional[str]]] = set()
+            uniq = []
+            for d in decisions:
+                if (d.action, d.machine_id) not in seen:
+                    seen.add((d.action, d.machine_id)); uniq.append(d)
+            for d in uniq:
+                if d.machine_id is None or d.action == "none":
+                    continue
+                if d.action == "resume":
+                    self.client.resume(d.machine_id)
+                elif d.action == "suspend":
+                    self.client.suspend(d.machine_id)
+                elif d.action == "probe":
+                    self.client.get_state(d.machine_id)
+                else:  # pragma: no cover - defensive
+                    continue
+                done.append(f"{d.action}:{d.machine_id}:{d.reason}")
+            if tick_id is not None:
+                self._executed_ticks.append(tick_id)
+                self._executed_ticks = self._executed_ticks[-200:]
+                self._persist()
         return done
 
     def observe_heartbeat(self, hb: Heartbeat) -> bool:
-        fresh = heartbeat_is_fresh(self._last_heartbeat.get(hb.machine_id), hb)
-        if fresh:
-            self._last_heartbeat[hb.machine_id] = hb
-        return fresh
+        with self._lock:
+            prev = self._last_heartbeat.get(hb.machine_id)
+            # A heartbeat carrying an older fence than one already seen
+            # from this machine is a stale coordinator replay.
+            if prev is not None and hb.fence_token < prev.fence_token:
+                return False
+            fresh = heartbeat_is_fresh(prev, hb)
+            if fresh:
+                self._last_heartbeat[hb.machine_id] = hb
+                self._persist()
+            return fresh
 
 
 class UnimplementedPlatformClient:

@@ -143,3 +143,29 @@ test("wake mode uses only the standby machine's account credential", async () =>
   assert.equal(wake.opts.headers.authorization, "Bearer key-b-not-real");
   assert.equal(store.get("sentinel-state-v1").needsWake, false);
 });
+
+test("coordinator cannot be duty or next duty; stale seq rejected", async () => {
+  const { env } = makeEnv({ SENTINEL_MODE: "probe_only" });
+  const post = (body) => worker.fetch(new Request("https://sentinel.invalid/heartbeat", {
+    method: "POST", headers: { "x-sentinel-token": "test-token-not-real" },
+    body: JSON.stringify(body) }), env);
+  assert.equal((await post({ dutyId: "machine-c", nextDutyId: "machine-a", fence: 1, seq: 1 })).status, 400);
+  assert.equal((await post({ dutyId: "machine-a", nextDutyId: "machine-c", fence: 1, seq: 1 })).status, 400);
+  await heartbeat(env, { dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq: 5 });
+  assert.equal((await post({ dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq: 5 })).status, 409);
+  assert.equal((await post({ dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq: 3 })).status, 409);
+});
+
+test("stale heartbeat: sentinel probes nothing", async () => {
+  const { env, store } = makeEnv({ SENTINEL_MODE: "wake",
+    PROVIDER_API_BASE: "https://api.invalid", PROVIDER_CREDENTIAL_B: "key-b-not-real" });
+  const calls = stubFetch(async () => new Response("down", { status: 503 }));
+  await heartbeat(env, { dutyId: "machine-a", nextDutyId: "machine-b", fence: 1, seq: 1, dutyResumedAt: 1 });
+  const state = store.get("sentinel-state-v1");
+  state.updatedAt = Date.now() - 20 * 60 * 1000;
+  store.set("sentinel-state-v1", state);
+  const result = await tick(env);
+  assert.equal(result.reason, "heartbeat_stale");
+  assert.equal(calls.length, 0);
+  assert.equal(store.get("sentinel-state-v1").needsWake, true);
+});

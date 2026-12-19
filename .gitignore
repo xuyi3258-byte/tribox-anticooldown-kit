@@ -25,3 +25,7 @@ __pycache__/
 .DS_Store
 .idea/
 .vscode/
+*.lock
+keeper-state.json
+fence-state.json
+refresh-epoch.json
