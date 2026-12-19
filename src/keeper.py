@@ -147,6 +147,9 @@ class Keeper:
         minutes_into_shift: float,
         eff_duty: float,
         minutes_until_handover: float,
+        prev_duty_id: Optional[str] = None,
+        minutes_since_handover: Optional[float] = None,
+        suspend_after_minutes: float = 5.0,
     ) -> list[KeeperDecision]:
         if not api_ok:
             return [KeeperDecision("none", None, "api_unknown_fail_closed")]
@@ -184,6 +187,51 @@ class Keeper:
                 decisions.append(
                     KeeperDecision("resume", next_duty_id, "duty_unavailable_cover")
                 )
+
+        # Cold start / liveness: the duty machine itself is known
+        # suspended (fresh deployment, cooldown just ended, idle-paused)
+        # and nobody else is running.  Resuming the *duty* machine is
+        # not touching a resting machine -- without this, a missed
+        # prewarm window (e.g. API outage) leaves every machine
+        # suspended and plan() returns "none" forever.
+        next_state = states.get(next_duty_id) if next_duty_id else None
+        if duty_state == "suspended" and next_state != "running":
+            decisions.append(
+                KeeperDecision("resume", duty_id, "duty_suspended_cold_start")
+            )
+
+        # Late prewarm: handover time already passed (window missed
+        # during an API outage) but duty is still running and next is
+        # known suspended.  Resume next now instead of waiting for
+        # duty to hit its cap and cool down.
+        if (
+            next_duty_id is not None
+            and minutes_until_handover < 0.0
+            and duty_state == "running"
+            and next_state == "suspended"
+        ):
+            decisions.append(
+                KeeperDecision("resume", next_duty_id, "late_prewarm_missed_window")
+            )
+
+        # Post-handover suspend: the outgoing duty must be actively
+        # suspended a few minutes after handover, or it keeps its run
+        # clock accumulating ("fake sleep") and aligns with the new
+        # duty.  Only the known-running previous duty, never a resting
+        # machine, and never the current duty.  With a 2-machine service
+        # pool the previous duty IS the next duty: suspend it anyway
+        # (prewarm will resume it), unless its prewarm window is near.
+        if (
+            prev_duty_id is not None
+            and prev_duty_id != duty_id
+            and minutes_since_handover is not None
+            and minutes_since_handover >= suspend_after_minutes
+            and minutes_until_handover > self.prewarm_minutes
+            and states.get(prev_duty_id) == "running"
+        ):
+            decisions.append(
+                KeeperDecision("suspend", prev_duty_id, "post_handover_suspend")
+            )
 
         # Deliberately absent: probing, resuming or suspending resting
         # machines.  Resting machines are left alone to idle-pause.

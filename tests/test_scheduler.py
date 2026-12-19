@@ -256,6 +256,73 @@ class KeeperTests(unittest.TestCase):
         )
         self.assertTrue(all(d.machine_id != "machine-c" for d in decisions))
 
+    def test_cold_start_resumes_suspended_duty(self):
+        # Fresh deployment / cooldown just ended: duty suspended, nobody
+        # running.  Without this the system stays dead forever.
+        keeper = Keeper(FakeClient())
+        decisions = keeper.plan(
+            api_ok=True,
+            states={"machine-a": "suspended", "machine-b": "suspended"},
+            duty_id="machine-a",
+            next_duty_id="machine-b",
+            minutes_into_shift=0,
+            eff_duty=105,
+            minutes_until_handover=105,
+        )
+        self.assertIn(("resume", "machine-a"), {(d.action, d.machine_id) for d in decisions})
+        # But if next is already running, do not resume duty (handover instead).
+        decisions = keeper.plan(
+            api_ok=True,
+            states={"machine-a": "suspended", "machine-b": "running"},
+            duty_id="machine-a",
+            next_duty_id="machine-b",
+            minutes_into_shift=0,
+            eff_duty=105,
+            minutes_until_handover=105,
+        )
+        self.assertNotIn(("resume", "machine-a"), {(d.action, d.machine_id) for d in decisions})
+
+    def test_late_prewarm_after_missed_window(self):
+        keeper = Keeper(FakeClient())
+        decisions = keeper.plan(
+            api_ok=True,
+            states={"machine-a": "running", "machine-b": "suspended"},
+            duty_id="machine-a",
+            next_duty_id="machine-b",
+            minutes_into_shift=120,
+            eff_duty=105,
+            minutes_until_handover=-15,
+        )
+        self.assertIn(("resume", "machine-b"), {(d.action, d.machine_id) for d in decisions})
+
+    def test_post_handover_suspend_only_prev_duty(self):
+        keeper = Keeper(FakeClient())
+        decisions = keeper.plan(
+            api_ok=True,
+            states={"machine-a": "running", "machine-b": "running", "machine-c": "suspended"},
+            duty_id="machine-b",
+            next_duty_id="machine-c",
+            minutes_into_shift=10,
+            eff_duty=105,
+            minutes_until_handover=95,
+            prev_duty_id="machine-a",
+            minutes_since_handover=6,
+        )
+        self.assertIn(("suspend", "machine-a"), {(d.action, d.machine_id) for d in decisions})
+        # Too early: no suspend yet.
+        decisions = keeper.plan(
+            api_ok=True,
+            states={"machine-a": "running", "machine-b": "running", "machine-c": "suspended"},
+            duty_id="machine-b",
+            next_duty_id="machine-c",
+            minutes_into_shift=3,
+            eff_duty=105,
+            minutes_until_handover=102,
+            prev_duty_id="machine-a",
+            minutes_since_handover=3,
+        )
+        self.assertNotIn("suspend", {d.action for d in decisions})
+
     def test_heartbeat_freshness(self):
         hb1 = Heartbeat.new("machine-a")
         hb2 = hb1.advance()

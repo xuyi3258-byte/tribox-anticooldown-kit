@@ -115,6 +115,10 @@ cp config.example.json config.json
 
 # 4. 先影子运行 1~2 周: keeper.plan() 只记录「本会做什么」, 不执行
 #    与真实状态对照无分歧后, 再打开 execute()
+#    注意: 影子运行是与现有值班方式并行对照, 不是让机器无人值班;
+#    冷启动时值班机处于 suspended, keeper 会 resume 值班机本身
+#    (duty_suspended_cold_start), 错过预热窗也会迟到补唤醒下一班,
+#    交班后 5 分钟主动 suspend 旧值班机重置其运行钟
 ```
 
 哨兵（`sentinel/worker.js`）是可选的最后兜底：部署到 Cloudflare Workers，绑定 KV 命名空间 `SENTINEL_KV`，用 secret 绑定设置 `SENTINEL_TOKEN`（及平台凭据），把机器表换成你的占位配置。它的规矩：KV 与 Cache 两份状态取较新的一份；**所有角色**（含协调机）都受保护、只探值班机；平台状态说 down 时先查 health 再决定是否唤醒（状态可能滞后）；冷启动容忍 + 连续失败阈值后最多唤醒一台；fence 超上限拒绝；公开端点限流，token 只走 `X-Sentinel-Token` 请求头，URL 里带 token 直接拒绝（URL 会进日志）。
