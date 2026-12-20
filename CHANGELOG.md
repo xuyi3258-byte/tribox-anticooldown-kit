@@ -5,6 +5,36 @@
 
 ## Unreleased
 
+- 生产通用改进脱敏同步：新增 `docs/production-lessons.md`
+  （框架版摘录，来自真实三机生产审计第 5–9 轮的通用
+  教训，已脱敏、架构不同处只给原则不给代码）：fence
+  上限覆盖签发方真实量级+夹具真实量级、manual 维护
+  保护来源/TTL/逐角色过期/空数组不覆盖、invalid/
+  jump/epoch 受控接纳 pending 确认、capture 备份
+  标记原子+sha 清单、受控同步删除 symlink 父段
+  realpath+源缺失不删、回滚 re-gate/wait 不累计
+  bypass/manual 永不 bypass/双 pending 只处理
+  最旧、verify 分 TRANSIENT 重试不计次 vs
+  CONFIRMED 才回滚+exec 信封拆包+空格文件名分隔、
+  manifest epoch 数值比较/坏行隔离/重复行取 max、
+  密钥轮换锁+哈希复查、告警去重键按事故不按时间
+  取整、统一入口原则（单公开地址/休息直链不公开/
+  入口不摸休息机单飞负缓存/ready 门控/静态 stale
+  限静态/客户端切备用防循环）。代码小改两处：
+  ① `rotation_feasibility` 新增 handover 须小于
+  shift 一条（此前 `handover_minutes >=
+  shift_minutes` 仍报 feasible，现记入 problems；
+  **行为变更**：交班时长不小于一个班长的参数组合
+  现在判不可行）。② 哨兵 `sentinel/worker.js` seq
+  补绝对上限与跳变上限、与开箱版同口径
+  （`MAX_SEQ=1_000_000_000`、`MAX_SEQ_JUMP=100_000`：
+  心跳 seq 超上限 400、相对当前 seq 跳变超上限
+  409 `seq jump too large`，存量状态 seq 超上限
+  按无效状态处理；**行为变更**：此前能被接受的
+  远期 seq 跳变心跳现在被拒，防一次坏心跳把 seq
+  抬到合法 keeper 永远 stale）。README 目录加
+  生产教训链接。
+
 - 同步开箱版（ready）同源审查修复（框架版 API 保持精简）：
   `FencingArbiter.observe` 拒绝跳变令牌（默认 >1024，防伪造
   远期令牌锁死全队）并记录 `last_observe_rejection`，新增显式

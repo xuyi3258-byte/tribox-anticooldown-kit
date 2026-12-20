@@ -419,6 +419,10 @@ def rotation_feasibility(
     * PAD must absorb keeper scheduling jitter:
       ``pad >= scheduler_max_delay + handover + margin`` when a delay
       estimate is supplied (e.g. GitHub Actions cron jitter).
+    * Handover itself must fit inside one shift:
+      ``handover < shift``.  A handover that takes a whole shift (or
+      more) can never complete before the next rotation point, so
+      every shift starts already behind.
 
     ``run_cap_minutes`` must be the *lowest* cap across machines: when
     caps differ (one machine tiered up after a cooldown), scheduling
@@ -456,6 +460,10 @@ def rotation_feasibility(
         problems.append(
             "prewarm window too small for keeper scheduling jitter "
             "(prewarm >= scheduler max delay + resume/handover time)")
+    if handover_minutes >= float(shift_minutes):
+        problems.append(
+            "handover not shorter than one shift "
+            "(handover must finish within a single shift)")
     return {
         "feasible": not problems,
         "eff_duty_minutes": eff,

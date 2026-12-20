@@ -448,6 +448,7 @@ sim/sim_n.py          N=2/3/4/5 极端模拟 (种子固定可复现)
 sim/RESULTS.md        模拟结果表与解读
 tests/                单元测试 (python -m unittest discover -s tests)
 docs/deployment.md    部署清单: keeper 放置/入口层/影子验收/冷恢复
+docs/production-lessons.md  生产教训: 真实三机审计第 5-9 轮通用教训 (脱敏摘录, 只给原则)
 examples/keeper_main.py  开箱入口: --init / --check / 影子主循环·--once / --execute
 examples/deploy/      Docker / systemd / cron 常驻模板 + 哨兵一键部署脚本 (默认 probe_only)
 CHANGELOG.md / SECURITY.md / README.en.md  变更记录 / 安全说明 / 英文版

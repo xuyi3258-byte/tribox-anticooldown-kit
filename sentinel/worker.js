@@ -95,6 +95,8 @@ const RATE_LIMIT_PER_MINUTE = 30;
 const STATE_KEY = "sentinel-state-v1";
 const WAKE_RETRY_COOLDOWN_MS = 10 * 60 * 1000; // bound failed wake attempts
 const HEARTBEAT_STALE_MS = 15 * 60 * 1000; // duty assignment older than this is untrusted
+const MAX_SEQ = 1_000_000_000; // absolute seq cap (cf. MAX_FENCE)
+const MAX_SEQ_JUMP = 100_000; // seq leap cap, same value as keeper MAX_SEQ_JUMP
 
 // Explicit mode switch (see header).  Unknown values fail closed.
 function sentinelMode(env) {
@@ -179,7 +181,7 @@ async function readState(env) {
   } catch (_) { /* KV copy may still exist */ }
   const valid = candidates.filter(
     (s) => s && Number.isSafeInteger(s.fence) && s.fence >= 0 && s.fence <= MAX_FENCE
-      && Number.isSafeInteger(s.seq) && s.seq >= 0
+      && Number.isSafeInteger(s.seq) && s.seq >= 0 && s.seq <= MAX_SEQ
       && (s.updatedAt == null || Number.isFinite(s.updatedAt))
       && (s.lastHeartbeatAt == null || Number.isFinite(s.lastHeartbeatAt))
       && typeof s.dutyId === "string" && s.dutyId.length > 0
@@ -483,8 +485,9 @@ export default {
       // (one counter for the whole rotation, not per machine).
       // Missing/null/float/string/negative seq must not bypass
       // replay protection by being coerced to 0.
-      if (!Number.isSafeInteger(body.seq) || body.seq < 0) {
-        return text("seq must be a non-negative integer", 400);
+      if (!Number.isSafeInteger(body.seq) || body.seq < 0 ||
+          body.seq > MAX_SEQ) {
+        return text("seq must be a non-negative integer within cap", 400);
       }
       const PLATFORM_STATUSES = ["running", "suspended", "cooldown", "down", "unknown"];
       if (body.platformStatus != null &&
@@ -495,6 +498,14 @@ export default {
       const current = await readState(env);
       if (current && body.fence < current.fence) {
         return text("stale fence", 409);
+      }
+      // Seq jump cap (cf. fence jump): one buggy/compromised
+      // heartbeat must not leap seq so far that every legitimate
+      // keeper heartbeat is "stale" forever.  Applies across fence
+      // changes too; a seq RESET is only allowed with a fence bump
+      // (same-fence stale check below), never a leap.
+      if (current && body.seq > (current.seq || 0) + MAX_SEQ_JUMP) {
+        return text("seq jump too large", 409);
       }
       // Same fence, older/equal seq = replayed heartbeat; accepting it
       // would roll duty assignment backwards.
