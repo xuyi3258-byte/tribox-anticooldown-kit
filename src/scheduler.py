@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import fcntl
+import glob as _glob
 import math
 import re
 import json
@@ -32,6 +33,7 @@ import os
 import threading
 import tempfile
 import uuid
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
@@ -44,12 +46,15 @@ __all__ = [
     "eff_duty_minutes",
     "rotation_feasibility",
     "safe_window_minutes",
+    "coordinator_deploy_window",
     "should_pad_handover",
     "may_touch",
     "refresh_plan",
     "RefreshEpoch",
     "FencingArbiter",
     "PendingQueue",
+    "PENDING_QUEUE_MAX_ITEMS",
+    "PENDING_QUEUE_MAX_CORRUPT_FILES",
 ]
 
 
@@ -57,8 +62,21 @@ __all__ = [
 # Validation helpers / unified config
 # ---------------------------------------------------------------------------
 
+def _is_finite_number(value: Any) -> bool:
+    """Overflow-safe finite check: ``math.isfinite(10**400)`` raises
+    OverflowError converting the huge integer to float.  Such a value
+    is simply not a usable finite number (Fail-Closed), never a crash
+    in a gate that must answer True/False."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
 def _finite(value: Any, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if not _is_finite_number(value):
         raise ValueError(f"{name} must be a finite number")
     return float(value)
 
@@ -71,17 +89,71 @@ def _pos_int(value: Any, name: str) -> int:
 
 @contextlib.contextmanager
 def _file_lock(path: Path):
-    """Cross-process POSIX flock on a sibling lockfile."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    """Cross-process POSIX flock on a sibling lockfile.
+
+    Aliases are resolved first: ``link/state.json`` and
+    ``real/state.json`` are one state file and must share ONE
+    lockfile, or two processes serialise on different locks and race
+    the same file.  The lockfile itself is opened ``O_NOFOLLOW``: a
+    planted ``state.json.lock`` symlink must not redirect the flock
+    (or the fchmod below) onto an unrelated file -- that fails
+    closed instead.  A pre-existing lockfile with wider permissions
+    (older/umask-created deployment) is tightened to 0o600,
+    best-effort: a lockfile owned by another user still flocks
+    correctly, and refusing would break a shared state directory
+    that otherwise works.
+    """
+    resolved = Path(path).resolve()
+    # Same ancestor-durability rule as _atomic_write_json: creating
+    # a fresh state-directory subtree here (the lock is usually the
+    # first thing to touch it) must fsync each created ancestor's
+    # parent, or a crash can lose the whole subtree.
+    missing = []
+    ancestor = resolved.parent
+    while not ancestor.exists():
+        missing.append(ancestor)
+        if ancestor.parent == ancestor:
+            break
+        ancestor = ancestor.parent
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    for created in missing:
+        _fsync_dir_best_effort(created.parent)
+    fd = os.open(str(resolved) + ".lock",
+                 os.O_CREAT | os.O_RDWR
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
         finally:
-            os.close(fd)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def _resolve_state_path(path: str | Path, *, label: str = "state") -> Path:
+    """Canonical state-file path, alias-safe.
+
+    Resolved once at construction: a relative path keeps naming the
+    same file after a chdir, and symlink/``..`` aliases of one file
+    share one lockfile (and one atomic-replace target -- replacing
+    through a symlink path would replace the link itself and split
+    the state in two).  A DANGLING symlink is refused: its target
+    was deleted, and treating it as "new deployment" would silently
+    reset the guard to zero and re-run/re-issue everything it
+    existed to prevent.
+    """
+    raw = Path(path)
+    if raw.is_symlink() and not raw.exists():
+        raise RuntimeError(
+            f"{label} state path {raw} is a dangling symlink; "
+            "refusing to reset state to a fresh deployment")
+    return raw.resolve()
 
 
 def load_config(path: str | Path, *, allow_placeholders: bool = False) -> dict[str, Any]:
@@ -405,6 +477,20 @@ def safe_window_minutes(shift_minutes: float, pad_minutes: float = 45.0) -> floa
     return max(0.0, _finite(shift_minutes, "shift_minutes") - 2.0 * float(pad_minutes))
 
 
+def _state_age_ok(state_age_seconds: Any, max_state_age_seconds: Any) -> bool:
+    """TOCTOU guard for snapshot-based gates: a state observed long
+    ago must not authorise touching a machine now (it may have
+    suspended/cooled since the snapshot).  ``None`` age keeps the
+    legacy contract -- the caller owns freshness -- but a supplied
+    age is judged strictly: finite, non-negative, within the TTL."""
+    if state_age_seconds is None:
+        return True
+    return (_is_finite_number(state_age_seconds)
+            and _is_finite_number(max_state_age_seconds)
+            and 0 <= state_age_seconds <= max_state_age_seconds
+            and max_state_age_seconds > 0)
+
+
 def coordinator_deploy_window(
     minutes_into_shift: float,
     eff_duty: float,
@@ -412,6 +498,8 @@ def coordinator_deploy_window(
     guard_minutes: float = 45.0,
     coordinator_state: Optional[str] = None,
     api_ok: bool = True,
+    state_age_seconds: Optional[float] = None,
+    max_state_age_seconds: float = 300.0,
 ) -> bool:
     """Whether pending work for the coordinator machine may be applied now.
 
@@ -426,8 +514,13 @@ def coordinator_deploy_window(
     cooldown / down, means wait.  A known-suspended coordinator may be
     resumed inside this window (that resume is the scheduled refresh
     window, not a probe); a running one is simply used.
+    ``state_age_seconds`` (when supplied) must be within
+    ``max_state_age_seconds``: a stale snapshot does not authorise
+    acting on the coordinator now.
     """
-    if not api_ok:
+    if api_ok is not True:
+        return False
+    if not _state_age_ok(state_age_seconds, max_state_age_seconds):
         return False
     try:
         minutes_into_shift = _finite(minutes_into_shift, "minutes_into_shift")
@@ -476,6 +569,8 @@ def may_touch(
     eff_duty: Optional[float] = None,
     minutes_until_own_shift: Optional[float] = None,
     prewarm_minutes: float = 5.0,
+    state_age_seconds: Optional[float] = None,
+    max_state_age_seconds: float = 300.0,
 ) -> bool:
     """Decide whether probing / health-checking a machine is allowed.
 
@@ -488,17 +583,23 @@ def may_touch(
     * The machine is the duty machine inside its effective-duty window,
       OR it is the next duty inside its prewarm window (the few minutes
       before handover where waking it is intentional).
+    * Freshness: when ``state_age_seconds`` is supplied it must be
+      within ``max_state_age_seconds`` (default 300 s).  A machine
+      that was running in an old snapshot may have suspended since;
+      probing it then is the fake-sleep wake.  ``None`` keeps the
+      legacy contract (caller owns freshness).
 
     Resuming a machine on schedule is a separate, explicit keeper
     action -- it is not a "touch" and does not go through this gate.
     """
-    if not api_ok:
+    if api_ok is not True or not isinstance(is_duty, bool):
         return False
     if state != "running":
         return False
+    if not _state_age_ok(state_age_seconds, max_state_age_seconds):
+        return False
     for _v in (minutes_into_shift, eff_duty, minutes_until_own_shift, prewarm_minutes):
-        if _v is not None and (isinstance(_v, bool) or not isinstance(_v, (int, float))
-                               or not math.isfinite(_v)):
+        if _v is not None and not _is_finite_number(_v):
             return False
     if prewarm_minutes < 0:
         return False
@@ -511,21 +612,67 @@ def may_touch(
     return 0.0 <= minutes_until_own_shift <= prewarm_minutes
 
 
+def _fsync_dir_best_effort(directory: Path) -> None:
+    """fsync a directory so a rename/creation inside it is durable.
+
+    Best-effort after a successful ``os.replace``: reporting failure
+    at that point would tear caller state (disk updated, memory not)
+    and invite a duplicate retry, which is worse than the small
+    durability window on filesystems that reject directory fsync.
+    """
+    try:
+        dir_fd = os.open(str(directory), os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass  # best-effort whole: close must not tear state
+
+
 def _atomic_write_json(path: Path, payload: Any) -> None:
+    # allow_nan=False, encoded before any file is touched:
+    # NaN/Infinity must never reach disk, where they would poison
+    # every later comparison.
+    text = json.dumps(payload, ensure_ascii=False, indent=2,
+                      allow_nan=False)
+    path = Path(path)
+    # Collect every ancestor this call creates: fsyncing only the
+    # immediate parent leaves a freshly created intermediate
+    # directory entry itself non-durable, so a crash can lose the
+    # whole subtree (and the state in it) even though the file
+    # write was fsynced.  This is the empty/new state directory
+    # case: first write into ``a/b/c/state.json``.
+    missing = []
+    ancestor = path.parent
+    while not ancestor.exists():
+        missing.append(ancestor)
+        if ancestor.parent == ancestor:
+            break
+        ancestor = ancestor.parent
     path.parent.mkdir(parents=True, exist_ok=True)
+    for created in missing:
+        _fsync_dir_best_effort(created.parent)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
+        # mkstemp already creates 0o600; set it explicitly so the
+        # state file never exists with wider permissions than
+        # intended, whatever the platform/umask does.
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write(text)
             fh.flush(); os.fsync(fh.fileno())
         os.replace(tmp_name, path)
     except BaseException:
         try: os.unlink(tmp_name)
         except OSError: pass
         raise
-    dir_fd = os.open(str(path.parent), os.O_DIRECTORY)
-    try: os.fsync(dir_fd)
-    finally: os.close(dir_fd)
+    _fsync_dir_best_effort(path.parent)
 
 
 # ---------------------------------------------------------------------------
@@ -579,25 +726,81 @@ class RefreshEpoch:
     state_path: Optional[str] = None
     _ran: set[tuple[int, str]] = field(default_factory=set)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    _state_established: bool = field(default=False, repr=False)
+
+    # One shift per second for ~31 years; past this the epoch is
+    # corrupt/forged, and begin_shift refuses rather than wrapping
+    # or growing without bound.
+    MAX_EPOCH = 1_000_000_000
 
     def __post_init__(self) -> None:
         # Restart must not re-run a refresh: restore epoch/owner/ran-set
         # when a state path is configured.  Corrupt state raises instead
         # of silently resetting to epoch 0 (which would double-run).
-        if isinstance(self.current_epoch, bool) or not isinstance(self.current_epoch, int) or self.current_epoch < 0:
-            raise ValueError("current_epoch must be a non-negative integer")
-        if self.state_path and Path(self.state_path).exists():
-            data = json.loads(Path(self.state_path).read_text(encoding="utf-8"))
-            epoch = data["current_epoch"]
-            if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
-                raise ValueError("corrupt epoch state; refusing to reset")
-            self.current_epoch = epoch
-            self.owner = data.get("owner")
-            self._ran = set()
-            for e, j in data.get("ran", []):
-                if isinstance(e, bool) or not isinstance(e, int) or e < 0:
-                    raise ValueError("corrupt epoch state; refusing to reset")
-                self._ran.add((e, str(j)))
+        # Missing-file semantics: a missing state file at construction
+        # (incl. an empty/new state directory) means "new deployment"
+        # and is created immediately, under the lock, so two processes
+        # starting together cannot both see "missing" and diverge.  If
+        # the file later disappears, operations raise instead of
+        # silently resetting -- the state directory must be persistent;
+        # pointing this at a tmpfs that clears on reboot defeats it.
+        if (isinstance(self.current_epoch, bool)
+                or not isinstance(self.current_epoch, int)
+                or not 0 <= self.current_epoch <= self.MAX_EPOCH):
+            raise ValueError(
+                f"current_epoch must be an integer in [0, {self.MAX_EPOCH}]")
+        if self.owner is not None and (
+                not isinstance(self.owner, str) or not self.owner.strip()
+                or len(self.owner) > 128):
+            raise ValueError(
+                "owner must be a non-empty string of at most 128 chars or None")
+        if self.state_path:
+            self.state_path = str(_resolve_state_path(
+                self.state_path, label="epoch"))
+            with self._lock, self._flock():
+                if Path(self.state_path).exists():
+                    self._load_locked()
+                else:
+                    self._persist()
+                self._state_established = True
+
+    def _load_locked(self) -> None:
+        """Read+validate the state file.  Caller must hold the flock.
+        Commits memory only after every field validated; a file that
+        regressed below the in-memory epoch (stale restore/tamper)
+        raises instead of silently rewinding the guard."""
+        data = json.loads(Path(self.state_path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("corrupt epoch state; expected JSON object")
+        epoch = data.get("current_epoch")
+        if (isinstance(epoch, bool) or not isinstance(epoch, int)
+                or not 0 <= epoch <= self.MAX_EPOCH):
+            raise ValueError("corrupt epoch state; refusing to reset")
+        owner = data.get("owner")
+        if owner is not None and (not isinstance(owner, str)
+                                  or not owner.strip() or len(owner) > 128):
+            raise ValueError("corrupt epoch state; bad owner")
+        ran_raw = data.get("ran", [])
+        if not isinstance(ran_raw, list):
+            raise ValueError("corrupt epoch state; ran must be a list")
+        ran: set[tuple[int, str]] = set()
+        for entry in ran_raw:
+            if (not isinstance(entry, (list, tuple)) or len(entry) != 2
+                    or isinstance(entry[0], bool)
+                    or not isinstance(entry[0], int)
+                    or entry[0] < 0 or entry[0] > epoch
+                    or not isinstance(entry[1], str) or not entry[1]):
+                # A ran entry from a future epoch would poison the
+                # guard (that job could never run when its epoch
+                # arrives); anything malformed refuses to load.
+                raise ValueError("corrupt epoch state; bad ran entry")
+            if entry[0] == epoch:
+                ran.add((entry[0], entry[1]))
+        if epoch < self.current_epoch:
+            raise RuntimeError(
+                "epoch state regressed on disk; refusing to rewind "
+                "the refresh guard -- inspect/resync manually")
+        self.current_epoch, self.owner, self._ran = epoch, owner, ran
 
     def _persist(self, epoch=None, owner=None, ran=None) -> None:
         if not self.state_path:
@@ -616,17 +819,29 @@ class RefreshEpoch:
         return _file_lock(Path(self.state_path)) if self.state_path else contextlib.nullcontext()
 
     def _reload_locked(self) -> None:
-        if self.state_path and Path(self.state_path).exists():
-            fresh = RefreshEpoch(state_path=self.state_path)
-            if fresh.current_epoch >= self.current_epoch:
-                self.current_epoch, self.owner, self._ran = (
-                    fresh.current_epoch, fresh.owner, fresh._ran)
+        if not self.state_path:
+            return
+        if not Path(self.state_path).exists():
+            if self._state_established:
+                raise RuntimeError(
+                    "epoch state file disappeared; refusing to reset "
+                    "to epoch 0 (would double-run refreshes)")
+            return
+        # Reload unconditionally under the lock: another process may
+        # have begun a shift or marked a job ran since we last
+        # looked.  (The file is the truth; memory is only a cache.)
+        self._load_locked()
 
     def begin_shift(self, owner: str) -> int:
-        if not isinstance(owner, str) or not owner.strip():
-            raise ValueError("owner must be a non-empty string")
+        if not isinstance(owner, str) or not owner.strip() or len(owner) > 128:
+            raise ValueError(
+                "owner must be a non-empty string of at most 128 chars")
         with self._lock, self._flock():
             self._reload_locked()
+            if self.current_epoch >= self.MAX_EPOCH:
+                raise RuntimeError(
+                    "refresh epoch space exhausted; rotate the "
+                    "fleet epoch manually")
             new_epoch = self.current_epoch + 1
             new_ran = {x for x in self._ran if x[0] == new_epoch}
             # Write first, commit memory after: a failed write must
@@ -670,37 +885,94 @@ class FencingArbiter:
     increase; a command carrying an older token is rejected, and a
     token above ``max_fence`` is rejected as corrupt/forged rather
     than adopted (adopting it would lock out every legitimate actor).
+    A peer token implausibly far ahead (``max_observe_jump``) is
+    likewise rejected -- fence poisoning via one forged far-future
+    token must not lock the fleet out permanently -- with
+    ``resync()`` as the explicit, operator-confirmed recovery path
+    for a legitimately long-offline arbiter.
     """
 
     def __init__(self, max_fence: int = 1_000_000_000,
-                 state_path: str | Path | None = None) -> None:
+                 state_path: str | Path | None = None,
+                 max_observe_jump: int = 1024) -> None:
         if isinstance(max_fence, bool) or not isinstance(max_fence, int) or max_fence < 1:
             raise ValueError("max_fence must be a positive integer")
+        if (isinstance(max_observe_jump, bool)
+                or not isinstance(max_observe_jump, int)
+                or max_observe_jump < 1):
+            raise ValueError("max_observe_jump must be a positive integer")
         self.max_fence = max_fence
+        # A peer token further than this ahead of ours is treated as
+        # corrupt/forged, not adopted: adopting a huge jump would
+        # lock out every legitimate actor (fence poisoning).  Real
+        # takeovers advance the token by small steps.
+        self.max_observe_jump = max_observe_jump
         self.current_token = 0
         self.current_holder: Optional[str] = None
         # Persistence is what makes fencing survive a keeper restart:
         # without it a restarted arbiter re-issues token 1 and a stale
         # coordinator holding the old token 1 is accepted again.
-        self.state_path = Path(state_path) if state_path else None
+        # Missing file at construction = new deployment (created
+        # under lock); disappearing later raises rather than
+        # re-issuing token 1.
+        self.state_path = (_resolve_state_path(state_path, label="fencing")
+                           if state_path else None)
         self._lock = threading.RLock()
+        self._state_established = False
+        # Last rejected observe() as (holder, token, reason): a jump
+        # rejection is exactly the signal an operator needs to start
+        # the resync procedure, so it is surfaced instead of
+        # vanishing into a bare False.
+        self.last_observe_rejection: Optional[tuple[Any, Any, str]] = None
         if self.state_path:
             with self._locked():
-                self._reload_locked()
+                if self.state_path.exists():
+                    self._reload_locked()
+                else:
+                    self._persist_locked()
+                self._state_established = True
 
     def _locked(self):
         return _file_lock(self.state_path) if self.state_path else contextlib.nullcontext()
 
+    @staticmethod
+    def _holder_ok(holder: Any) -> bool:
+        return isinstance(holder, str) and bool(holder.strip()) and len(holder) <= 256
+
     def _reload_locked(self) -> None:
-        if not self.state_path or not self.state_path.exists():
+        if not self.state_path:
+            return
+        if not self.state_path.exists():
+            if self._state_established:
+                raise RuntimeError(
+                    "fencing state file disappeared; refusing to "
+                    "re-issue token 1")
             return
         data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("corrupt fencing state; expected JSON object")
         token = data.get("current_token")
+        holder = data.get("current_holder")
         if isinstance(token, bool) or not isinstance(token, int) or not 0 <= token <= self.max_fence:
             raise ValueError("corrupt fencing state; refusing to reset token")
+        if holder is not None and not self._holder_ok(holder):
+            raise ValueError("corrupt fencing state; bad holder")
+        if (token == 0) != (holder is None):
+            raise ValueError("corrupt fencing state; token/holder mismatch")
+        if token < self.current_token:
+            # The file went BACKWARDS (reset/tampered/restored stale
+            # copy): silently keeping memory ahead would let issue()
+            # overwrite it and mask a split-brain.
+            raise RuntimeError(
+                "fencing state regressed on disk; refusing to "
+                "continue -- inspect/resync manually")
+        if token == self.current_token and holder != self.current_holder:
+            raise RuntimeError(
+                "fencing state holder conflict at the same token; "
+                "refusing to continue -- inspect/resync manually")
         if token > self.current_token:
             self.current_token = token
-            self.current_holder = data.get("current_holder")
+            self.current_holder = holder
 
     def _persist_locked(self, token=None, holder=None) -> None:
         if self.state_path:
@@ -714,7 +986,66 @@ class FencingArbiter:
             self._reload_locked()
             return self.current_token, self.current_holder
 
+    def headroom(self) -> int:
+        """Tokens left before exhaustion (cross-process safe)."""
+        with self._lock, self._locked():
+            self._reload_locked()
+            return self.max_fence - self.current_token
+
+    def exhaustion_warning(self, threshold_tokens: int = 1000) -> bool:
+        """True when headroom is at/below ``threshold_tokens``.
+
+        Poll this (or watch for the RuntimeWarning issue() emits
+        inside the threshold) so token exhaustion is an alerted
+        maintenance event, not a surprise lockout."""
+        if (isinstance(threshold_tokens, bool)
+                or not isinstance(threshold_tokens, int)
+                or threshold_tokens < 0):
+            raise ValueError(
+                "threshold_tokens must be a non-negative integer")
+        return self.headroom() <= threshold_tokens
+
+    def resync(self, holder: str, token: int, *,
+               expected_current: Optional[int] = None) -> bool:
+        """Operator-confirmed resync past a rejected jump.
+
+        observe() refuses a peer token further than
+        ``max_observe_jump`` ahead (fence poisoning), but a
+        legitimately long-offline arbiter would then be stuck stale
+        forever with no recovery path.  This is that path -- and it
+        is deliberately explicit: call it only after verifying the
+        peer's (holder, token) out of band, never automatically on
+        an observe() rejection (that would re-open the poisoning
+        hole).  Forward-only, capped at ``max_fence``, optionally
+        compare-and-swap on ``expected_current`` so a race with
+        another resync fails instead of silently landing elsewhere.
+        """
+        if not self._holder_ok(holder):
+            return False
+        if (isinstance(token, bool) or not isinstance(token, int)
+                or token < 1 or token > self.max_fence):
+            return False
+        if expected_current is not None and (
+                isinstance(expected_current, bool)
+                or not isinstance(expected_current, int)
+                or expected_current < 0):
+            return False
+        with self._lock, self._locked():
+            self._reload_locked()
+            if (expected_current is not None
+                    and expected_current != self.current_token):
+                return False
+            if token <= self.current_token:
+                return False
+            self._persist_locked(token, holder)  # disk first
+            self.current_token, self.current_holder = token, holder
+            self.last_observe_rejection = None
+            return True
+
     def issue(self, holder: str) -> int:
+        if not self._holder_ok(holder):
+            raise ValueError(
+                "holder must be a non-empty string of at most 256 chars")
         with self._lock, self._locked():
             self._reload_locked()
             if self.current_token >= self.max_fence:
@@ -722,6 +1053,12 @@ class FencingArbiter:
             new_token = self.current_token + 1
             self._persist_locked(new_token, holder)  # disk first
             self.current_token, self.current_holder = new_token, holder
+            if self.max_fence - new_token <= 1000:
+                warnings.warn(
+                    "fencing token space nearly exhausted: "
+                    f"{self.max_fence - new_token} tokens left; "
+                    "plan a fleet-epoch rotation",
+                    RuntimeWarning, stacklevel=2)
             return new_token
 
     def accept(self, holder: str, token: int) -> bool:
@@ -733,22 +1070,47 @@ class FencingArbiter:
             return token == self.current_token and holder == self.current_holder
 
     def observe(self, holder: str, token: int) -> bool:
-        """Adopt a strictly newer token seen from a peer; reject stale
-        or out-of-range tokens without changing state."""
+        """Adopt a strictly newer token seen from a peer; reject stale,
+        out-of-range, or implausibly-jumping tokens (fence poisoning:
+        a forged far-future token would lock out legitimate actors)
+        without changing state.  Rejections are recorded in
+        ``last_observe_rejection``; recovery from a genuine jump is
+        the explicit ``resync()``, never automatic adoption."""
         if isinstance(token, bool) or not isinstance(token, int) or token < 1 or token > self.max_fence:
+            self.last_observe_rejection = (holder, token, "out_of_range")
+            return False
+        if not self._holder_ok(holder):
+            self.last_observe_rejection = (holder, token, "bad_holder")
             return False
         with self._lock, self._locked():
             self._reload_locked()
             if token <= self.current_token:
+                self.last_observe_rejection = (holder, token, "stale")
+                return False
+            if token - self.current_token > self.max_observe_jump:
+                self.last_observe_rejection = (holder, token, "jump")
                 return False
             self._persist_locked(token, holder)  # disk first
             self.current_token, self.current_holder = token, holder
+            self.last_observe_rejection = None
             return True
 
 
 # ---------------------------------------------------------------------------
 # Pending deployment queue
 # ---------------------------------------------------------------------------
+
+# Item-count cap: without one, a runaway producer grows the file
+# without bound and every queue operation reloads/deep-copies it
+# under the flock -- an OOM/lock-contention wedge, not a deployment
+# queue.  Enqueue refuses (never truncates) past this; a file
+# already past it is isolated as corrupt.
+PENDING_QUEUE_MAX_ITEMS = 10_000
+# Isolated corrupt files kept for forensics.  Without a cap, a
+# repeatedly-corrupting writer fills the disk one queue file at a
+# time.
+PENDING_QUEUE_MAX_CORRUPT_FILES = 5
+
 
 class PendingQueue:
     """Durable queue of pending deployments / commands.
@@ -757,25 +1119,64 @@ class PendingQueue:
     * Enqueueing for a target supersedes only that target's pending
       items; other targets are untouched.
     * The queue is never truncated to a max length -- silently dropping
-      the oldest pending item loses a deployment.  (Bound it by
-      alerting on length, not by discarding.)
+      the oldest pending item loses a deployment.  At
+      ``PENDING_QUEUE_MAX_ITEMS`` enqueue *refuses* (the caller hears
+      about it) instead of discarding.
     * Writes are atomic: unique temp file in the same directory,
       ``fsync`` the file, ``os.replace``, ``fsync`` the directory.
     * A corrupt queue file is isolated (renamed aside) and the queue
       restarts empty, instead of crashing the keeper or being silently
-      overwritten -- the isolated file stays available for forensics.
+      overwritten -- the isolated file stays available for forensics
+      (newest ``PENDING_QUEUE_MAX_CORRUPT_FILES`` kept).  Isolation is
+      never silent: it warns and is counted in
+      ``corrupt_isolation_count`` / ``last_corrupt_error``, because
+      the pending deployments in the isolated file are NOT in the
+      restarted queue and need manual recovery.
     """
 
     def __init__(self, path: str | Path, keep_done: int = 100) -> None:
-        if isinstance(keep_done, bool) or not isinstance(keep_done, int) or keep_done < 0:
-            raise ValueError("keep_done must be a non-negative integer")
+        if (isinstance(keep_done, bool) or not isinstance(keep_done, int)
+                or not 0 <= keep_done <= PENDING_QUEUE_MAX_ITEMS):
+            raise ValueError(
+                "keep_done must be an integer in "
+                f"[0, {PENDING_QUEUE_MAX_ITEMS}]")
         self.keep_done = keep_done
         self._lock = threading.RLock()
-        self.path = Path(path)
+        # Resolve once, at construction: a relative path must keep
+        # naming the same queue (and the same sibling lockfile) after
+        # the process chdirs, and symlink / ``..`` aliases of one
+        # queue must not split into two queues with two locks.  A
+        # dangling symlink is refused (its target queue was deleted;
+        # silently starting empty would drop deployments).
+        self.path = _resolve_state_path(path, label="queue")
         self.items: list[dict[str, Any]] = []
         self.isolated_corrupt_path: Optional[Path] = None
+        # Corruption is never silent: every isolation warns, counts,
+        # and records the error for alerting callers.
+        self.corrupt_isolation_count = 0
+        self.last_corrupt_error: Optional[str] = None
         with self._lock, self._locked():
             self._load()
+
+    def _prune_corrupt_files(self, keep: Path) -> None:
+        """Bound isolated-corrupt forensics to the newest
+        PENDING_QUEUE_MAX_CORRUPT_FILES (``keep`` always kept)."""
+        try:
+            siblings = [
+                q for q in self.path.parent.glob(
+                    _glob.escape(self.path.name) + ".corrupt.*")
+                if q != keep and q.is_file() and not q.is_symlink()]
+        except OSError:
+            return
+        try:
+            siblings.sort(key=lambda q: q.stat().st_mtime_ns, reverse=True)
+        except OSError:
+            return
+        for stale in siblings[PENDING_QUEUE_MAX_CORRUPT_FILES - 1:]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
 
     # -- persistence ---------------------------------------------------
     def _load(self) -> None:
@@ -786,8 +1187,12 @@ class PendingQueue:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
                 raise ValueError("queue file is not a list of objects")
+            if len(data) > PENDING_QUEUE_MAX_ITEMS:
+                raise ValueError(
+                    f"queue file has {len(data)} items, over "
+                    f"the {PENDING_QUEUE_MAX_ITEMS}-item cap")
             self.items = data
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError) as exc:
             # Only genuine corruption is isolated.  OSError (permission,
             # transient IO) propagates fail-closed instead of
             # quarantining a healthy queue and losing deployments.
@@ -805,6 +1210,19 @@ class PendingQueue:
                 ) from replace_exc
             self.isolated_corrupt_path = isolated
             self.items = []
+            self.corrupt_isolation_count += 1
+            self.last_corrupt_error = f"{type(exc).__name__}: {exc}"
+            self._prune_corrupt_files(isolated)
+            # NEVER silent: pending deployments in the isolated file
+            # are not in the restarted queue, and the operator must
+            # hear about it (attribute + warning for alerting
+            # callers), not discover it later.
+            warnings.warn(
+                f"corrupt pending queue isolated to {isolated} "
+                f"({self.last_corrupt_error}); queue restarted "
+                "empty -- items in the isolated file need "
+                "manual recovery",
+                RuntimeWarning, stacklevel=3)
 
     def _save(self, items=None) -> None:
         _atomic_write_json(self.path, self.items if items is None else items)
@@ -864,6 +1282,11 @@ class PendingQueue:
                     "payload": copy.deepcopy(payload), "status": "pending"}
             kept.append(item)
             kept = self._pruned(kept)
+            if len(kept) > PENDING_QUEUE_MAX_ITEMS:
+                raise ValueError(
+                    "pending queue is full "
+                    f"({PENDING_QUEUE_MAX_ITEMS} items); refusing "
+                    "to enqueue rather than truncating")
             self._save(kept)  # disk first, then commit memory
             self.items = kept
             return copy.deepcopy(item)

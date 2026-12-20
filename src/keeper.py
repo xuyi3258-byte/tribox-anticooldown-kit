@@ -38,10 +38,45 @@ from dataclasses import dataclass, field
 from typing import Any, Optional, Protocol
 
 try:  # package import (src.keeper) or flat layout (core bundle)
-    from .scheduler import FencingArbiter, _atomic_write_json, _file_lock, may_touch
+    from .scheduler import (FencingArbiter, _atomic_write_json, _file_lock,
+                            _is_finite_number, _resolve_state_path, may_touch)
 except ImportError:  # run from src/ or flat: scheduler sits beside keeper
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from scheduler import FencingArbiter, _atomic_write_json, _file_lock, may_touch
+    from scheduler import (FencingArbiter, _atomic_write_json, _file_lock,
+                           _is_finite_number, _resolve_state_path, may_touch)
+
+
+# Anti-poisoning caps for persisted keeper state.  Sequence counters
+# (heartbeat seq / keeper tick_seq / pending seq) above this are
+# corrupt/forged, not a long-lived deployment: at one tick per
+# second 1e9 is ~31 years.  Adopting a larger value would poison
+# every later comparison, so it is an explicit corrupt-state error
+# wherever a counter is loaded -- never silently clamped down
+# (clamping a floor is what replays already-executed work).
+MAX_SEQ_COUNTER = 1_000_000_000
+MAX_FENCE_COUNTER = 1_000_000_000
+# Executed-tick ledger capacity.  Retention is 7 days; at a 60 s
+# tick that is 10,080 ticks, so the old 1,000-entry cap silently
+# evicted ticks after ~16.7 h and an ancient tick id became
+# re-executable long before its retention expired (capacity
+# inversion).  16,384 covers a 60 s tick for the full 7 days with
+# headroom, and _pruned_ticks additionally byte-bounds the ledger
+# so long tick ids cannot bloat the state file without bound.
+MAX_EXECUTED_TICKS = 16_384
+EXECUTED_TICK_RETENTION_SECONDS = 7 * 24 * 3600
+EXECUTED_TICKS_MAX_BYTES = 768 * 1024
+# Retired boot ids remembered per machine (replay guard).  Rolling
+# past this in the writer forgets the oldest boot; a persisted list
+# LONGER than this is rejected as corrupt, not silently truncated
+# (truncation drops the oldest retired boot and re-admits replay).
+MAX_RETIRED_BOOTS = 64
+MAX_TICK_ID_CHARS = 256
+# Persisted wall timestamps further than this into the future are
+# poison (clock step / forged floor): rejected as corrupt rather
+# than clamped down.  Fix the clock/state explicitly; never
+# silently reset.
+MAX_FUTURE_SKEW_SECONDS = 300.0
+_KNOWN_STATES = ("running", "suspended", "cooldown", "down")
 
 
 class PlatformClient(Protocol):
@@ -181,6 +216,12 @@ class Keeper:
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def __post_init__(self) -> None:
+        if self.state_path:
+            # Alias-safe like the other state files: symlink/``..``
+            # spellings share one file+lock; a dangling symlink is
+            # refused instead of silently resetting the ledger.
+            self.state_path = str(_resolve_state_path(
+                self.state_path, label="keeper"))
         with self._lock, self._flock():
             self._load_from_disk()
 
@@ -189,47 +230,132 @@ class Keeper:
         every read-modify-write: two keeper processes sharing a
         state_path (overlapping cron, rolling restart) otherwise
         re-execute finished ticks, accept replayed heartbeats and
-        overwrite each other's ledgers from stale memory."""
+        overwrite each other's ledgers from stale memory.
+
+        Normalisation is strict, never silently repairing: counters
+        above their caps, future wall timestamps (past the skew
+        allowance), over-long retired-boot lists and malformed
+        fields are corrupt state (ValueError, Fail-Closed), not
+        values to clamp/truncate -- clamping a floor down is what
+        replays already-executed work, and truncating retired boots
+        re-admits their replay.  The one trim is the executed-tick
+        ledger capacity (newest kept): refusing to load a full
+        ledger would lock the keeper out entirely, and retention is
+        still age+capacity+byte bounded on every write.
+        """
         if not self.state_path or not Path(self.state_path).exists():
             return
         data = json.loads(Path(self.state_path).read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("corrupt keeper state; expected JSON object")
+        moment = time.time()
+        fence_cap = (self.arbiter.max_fence if self.arbiter is not None
+                     else MAX_FENCE_COUNTER)
         hbs = data.get("heartbeats", {})
         if not isinstance(hbs, dict):
             raise ValueError("corrupt keeper state; heartbeats must be object")
         heartbeats = {}
         for mid, hb in hbs.items():
-            if not isinstance(hb, dict):
+            if (not isinstance(mid, str) or not mid or len(mid) > 128
+                    or not isinstance(hb, dict)):
                 raise ValueError("corrupt keeper state; heartbeat must be object")
+            seq, fence = hb.get("seq"), hb.get("fence_token", 0)
+            if (hb.get("machine_id") != mid
+                    or not isinstance(hb.get("boot_id"), str)
+                    or not hb.get("boot_id") or len(hb["boot_id"]) > 256
+                    or isinstance(seq, bool) or not isinstance(seq, int)
+                    or seq < 0 or seq > MAX_SEQ_COUNTER
+                    or not _is_finite_number(hb.get("monotonic_ts"))
+                    or hb["monotonic_ts"] < 0
+                    or not _is_finite_number(hb.get("wall_ts"))
+                    or hb["wall_ts"] < 0
+                    or hb["wall_ts"] > moment + MAX_FUTURE_SKEW_SECONDS
+                    or isinstance(fence, bool) or not isinstance(fence, int)
+                    or fence < 0 or fence > fence_cap
+                    or hb.get("state", "running") not in _KNOWN_STATES):
+                # A persisted fence/seq above the cap or a future
+                # wall_ts is corrupt/forged: adopting it would
+                # poison the slot so every legitimate later
+                # heartbeat looks stale.
+                raise ValueError(
+                    f"corrupt keeper state; bad heartbeat {mid!r}")
             try:
-                heartbeats[str(mid)] = Heartbeat(**hb)
+                heartbeats[mid] = Heartbeat(**hb)
             except TypeError as exc:
-                raise ValueError(f"corrupt keeper state; bad heartbeat {mid!r}") from exc
+                raise ValueError(
+                    f"corrupt keeper state; bad heartbeat {mid!r}") from exc
         raw_ticks = data.get("executed_ticks", {})
         if isinstance(raw_ticks, list):  # legacy format
-            now = time.time()
-            raw_ticks = {str(x): now for x in raw_ticks}
+            if any(not isinstance(x, str) or not x
+                   or len(x) > MAX_TICK_ID_CHARS for x in raw_ticks):
+                raise ValueError("corrupt keeper state; bad executed_ticks")
+            raw_ticks = {x: moment for x in raw_ticks}
         if not isinstance(raw_ticks, dict):
             raise ValueError("corrupt keeper state; executed_ticks must be object")
-        executed = {str(k2): float(v) for k2, v in raw_ticks.items()}
+        executed = {}
+        for tick_id, at in raw_ticks.items():
+            if (not isinstance(tick_id, str) or not tick_id
+                    or len(tick_id) > MAX_TICK_ID_CHARS
+                    or not _is_finite_number(at) or at < 0
+                    or at > moment + MAX_FUTURE_SKEW_SECONDS):
+                # A future ledger timestamp is a poisoned floor:
+                # adopting it evicts real entries by capacity and
+                # never ages out.  Reject, never clamp down.
+                raise ValueError(
+                    "corrupt keeper state; bad executed_ticks entry")
+            executed[tick_id] = float(at)
+        if len(executed) > MAX_EXECUTED_TICKS:
+            executed = dict(sorted(
+                executed.items(), key=lambda kv: kv[1])
+                [-MAX_EXECUTED_TICKS:])
         tick_seq = data.get("tick_seq", 0)
-        if isinstance(tick_seq, bool) or not isinstance(tick_seq, int) or tick_seq < 0:
-            raise ValueError("corrupt keeper state; tick_seq must be non-negative int")
+        if (isinstance(tick_seq, bool) or not isinstance(tick_seq, int)
+                or tick_seq < 0 or tick_seq > MAX_SEQ_COUNTER):
+            raise ValueError(
+                "corrupt keeper state; tick_seq must be an int in "
+                f"[0, {MAX_SEQ_COUNTER}] (above the seq counter cap "
+                "is corrupt/forged, refusing to adopt it)")
         retired_raw = data.get("retired_boots", {})
         if not isinstance(retired_raw, dict):
             raise ValueError("corrupt keeper state; retired_boots must be object")
-        retired = {str(k2): [str(b) for b in v] for k2, v in retired_raw.items()}
+        retired = {}
+        for mid, boots in retired_raw.items():
+            if (not isinstance(mid, str) or not mid or len(mid) > 128
+                    or not isinstance(boots, list)
+                    or len(boots) > MAX_RETIRED_BOOTS
+                    or len(set(boots)) != len(boots)
+                    or any(not isinstance(b, str) or not b
+                           or len(b) > 256 for b in boots)):
+                # Over-cap is REJECTED, not silently truncated:
+                # truncating drops the oldest retired boot and
+                # re-admits its replay.  Legitimate writers cap
+                # at MAX_RETIRED_BOOTS themselves.
+                raise ValueError("corrupt keeper state; bad retired_boots")
+            retired[mid] = list(boots)
         pending = data.get("pending_intent")
-        if pending is not None and not isinstance(pending, dict):
-            raise ValueError("corrupt keeper state; pending_intent must be object/null")
         if pending is not None:
+            if not isinstance(pending, dict):
+                raise ValueError(
+                    "corrupt keeper state; pending_intent must be object/null")
             acts = pending.get("actions")
+            seq, at = pending.get("seq", 0), pending.get("at", 0)
             if (not isinstance(pending.get("tick_id"), str)
+                    or not pending.get("tick_id")
+                    or len(pending["tick_id"]) > MAX_TICK_ID_CHARS
+                    or isinstance(seq, bool) or not isinstance(seq, int)
+                    or seq < 0 or seq > MAX_SEQ_COUNTER
+                    or not _is_finite_number(at) or at < 0
+                    or at > moment + MAX_FUTURE_SKEW_SECONDS
                     or not isinstance(acts, list)
                     or any(not isinstance(a, (list, tuple)) or len(a) != 3
                            for a in acts)):
-                raise ValueError("corrupt keeper state; bad pending_intent actions")
+                raise ValueError("corrupt keeper state; bad pending_intent")
+            # Rebuilt from exactly its schema fields: unknown keys
+            # are stripped, never retained/re-persisted.
+            pending = {
+                "tick_id": pending["tick_id"], "seq": seq,
+                "actions": [[a[0], a[1], a[2]] for a in acts],
+                "at": float(at)}
         # Commit only after every field validated.
         self._last_heartbeat = heartbeats
         self._executed_ticks = executed
@@ -238,12 +364,32 @@ class Keeper:
         self._retired_boots = retired
 
     @staticmethod
-    def _pruned_ticks(ticks: dict) -> dict:
-        cutoff = time.time() - 7 * 24 * 3600
-        ticks = {k2: v for k2, v in ticks.items() if v >= cutoff}
-        if len(ticks) > 1000:
-            ticks = dict(sorted(ticks.items(), key=lambda kv: kv[1])[-1000:])
-        return ticks
+    def _pruned_ticks(ticks: dict, *, now: float | None = None) -> dict:
+        """Age (7 d) + capacity (16,384) + byte-bounded ledger prune.
+
+        Capacity must cover the retention at a realistic tick rate
+        (see MAX_EXECUTED_TICKS); the byte bound keeps long tick ids
+        from bloating the state file.  Future timestamps past the
+        skew allowance are dropped here only for in-memory callers
+        -- on-disk future entries are corrupt and rejected in load.
+        """
+        moment = time.time() if now is None else now
+        cutoff = moment - EXECUTED_TICK_RETENTION_SECONDS
+        kept = {k2: v for k2, v in ticks.items()
+                if _is_finite_number(v)
+                and cutoff <= v <= moment + MAX_FUTURE_SKEW_SECONDS}
+        if (len(kept) <= MAX_EXECUTED_TICKS
+                and sum(len(k2) + 32 for k2 in kept)
+                <= EXECUTED_TICKS_MAX_BYTES):
+            return kept
+        ordered = sorted(kept.items(), key=lambda kv: kv[1])
+        ordered = ordered[-MAX_EXECUTED_TICKS:]
+        total = sum(len(k2) + 32 for k2, _ in ordered)
+        drop = 0
+        while total > EXECUTED_TICKS_MAX_BYTES and drop < len(ordered):
+            total -= len(ordered[drop][0]) + 32
+            drop += 1
+        return dict(ordered[drop:])
 
     def _state_payload(self, *, heartbeats=None, executed=None, tick_seq=None,
                        pending="__keep__", retired=None) -> dict:
@@ -282,8 +428,15 @@ class Keeper:
         prev_duty_id: Optional[str] = None,
         minutes_since_handover: Optional[float] = None,
         suspend_after_minutes: float = 5.0,
+        states_age_seconds: Optional[float] = None,
+        max_states_age_seconds: float = 300.0,
     ) -> list[KeeperDecision]:
-        if not api_ok:
+        # states_age_seconds: age of the ``states`` snapshot.  When
+        # supplied and past max_states_age_seconds the probe gate
+        # (may_touch) fails closed -- the duty machine may have
+        # suspended since the snapshot.  None = caller owns
+        # freshness (legacy contract).
+        if api_ok is not True:
             return [KeeperDecision("none", None, "api_unknown_fail_closed")]
         # Fail-Closed on malformed inputs instead of crashing the
         # tick (TypeError on None/NaN comparisons) or acting on them.
@@ -293,8 +446,7 @@ class Keeper:
             _nums.append(minutes_since_handover)
         if (not isinstance(duty_id, str) or not duty_id
                 or not isinstance(states, dict)
-                or any(isinstance(v, bool) or not isinstance(v, (int, float))
-                       or not math.isfinite(v) for v in _nums)):
+                or any(not _is_finite_number(v) for v in _nums)):
             return [KeeperDecision("none", None, "invalid_input_fail_closed")]
 
         decisions: list[KeeperDecision] = []
@@ -309,6 +461,8 @@ class Keeper:
             is_duty=True,
             minutes_into_shift=minutes_into_shift,
             eff_duty=eff_duty,
+            state_age_seconds=states_age_seconds,
+            max_state_age_seconds=max_states_age_seconds,
         ):
             decisions.append(KeeperDecision("probe", duty_id, "duty_in_eff_window"))
 
@@ -438,8 +592,15 @@ class Keeper:
         provider idempotency keys used where available.
         """
         done: list[str] = []
-        if tick_id is not None and (not isinstance(tick_id, str) or tick_id == ""):
-            raise ValueError("tick_id must be a non-empty string or None")
+        if tick_id is not None and (not isinstance(tick_id, str)
+                                    or tick_id == ""
+                                    or len(tick_id) > MAX_TICK_ID_CHARS):
+            # An over-long id would be written to the ledger and
+            # then rejected as corrupt on the next load -- refuse
+            # it here instead of poisoning our own state file.
+            raise ValueError(
+                "tick_id must be a non-empty string of at most "
+                f"{MAX_TICK_ID_CHARS} chars or None")
         if not api_ok:
             return done
         with self._lock, self._flock():
@@ -551,15 +712,19 @@ class Keeper:
         # it would poison this machine's slot (every legitimate later
         # heartbeat would look stale by comparison).
         if (not isinstance(hb.machine_id, str) or not hb.machine_id
+                or len(hb.machine_id) > 128
                 or not isinstance(hb.boot_id, str) or not hb.boot_id
-                or isinstance(hb.wall_ts, bool)
-                or not isinstance(hb.wall_ts, (int, float))
-                or not math.isfinite(hb.wall_ts)
-                or isinstance(hb.monotonic_ts, bool)
-                or not isinstance(hb.monotonic_ts, (int, float))
-                or not math.isfinite(hb.monotonic_ts)):
+                or len(hb.boot_id) > 256
+                # seq above the counter cap would poison the slot
+                # (and be rejected as corrupt on the next load).
+                or isinstance(hb.seq, bool) or not isinstance(hb.seq, int)
+                or hb.seq < 0 or hb.seq > MAX_SEQ_COUNTER
+                or not _is_finite_number(hb.wall_ts) or hb.wall_ts < 0
+                or not _is_finite_number(hb.monotonic_ts)
+                or hb.monotonic_ts < 0
+                or hb.state not in _KNOWN_STATES):
             return False
-        max_fence = self.arbiter.max_fence if self.arbiter else 1_000_000_000
+        max_fence = self.arbiter.max_fence if self.arbiter else MAX_FENCE_COUNTER
         if (isinstance(hb.fence_token, bool)
                 or not isinstance(hb.fence_token, int)
                 or not 0 <= hb.fence_token <= max_fence):
@@ -587,7 +752,7 @@ class Keeper:
                     boots = new_retired.setdefault(hb.machine_id, [])
                     if prev.boot_id not in boots:
                         boots.append(prev.boot_id)
-                    new_retired[hb.machine_id] = boots[-16:]
+                    new_retired[hb.machine_id] = boots[-MAX_RETIRED_BOOTS:]
                 new_heartbeats[hb.machine_id] = hb
                 # Disk first, then commit memory (no tearing).
                 self._persist(self._state_payload(

@@ -5,6 +5,29 @@
 
 ## Unreleased
 
+- 同步开箱版（ready）同源审查修复（框架版 API 保持精简）：
+  `FencingArbiter.observe` 拒绝跳变令牌（默认 >1024，防伪造
+  远期令牌锁死全队）并记录 `last_observe_rejection`，新增显式
+  `resync()`（运维确认、只进不退、可 CAS）与接近 `max_fence`
+  的 `headroom()`/`exhaustion_warning()`+`issue` 告警；
+  `PendingQueue` 损坏隔离不再静默（告警+计数+`last_corrupt_error`）、
+  `.corrupt` 取证文件上限 5、队列条数上限
+  `PENDING_QUEUE_MAX_ITEMS=10000`（满时拒绝入队、绝不截断，
+  超限文件按损坏隔离）；keeper `executed_ticks` 容量
+  1000→16384（修 7 天保留在 60 秒 tick 下的容量倒挂）+字节上限；
+  keeper 状态加载严格校验（超限计数/未来时间戳/超长
+  retired_boots 一律拒收为损坏，绝不静默钳制/截断）；
+  `may_touch`/`coordinator_deploy_window`/`Keeper.plan` 新增
+  状态年龄 TTL（`state_age_seconds`，默认上限 300 秒）；
+  `RefreshEpoch`/arbiter 空目录构造即落盘、状态文件消失/回退
+  报错不重置，原子写 fsync 全部新建祖先目录；状态路径
+  symlink 别名统一解析（悬空 symlink 拒绝）、锁文件
+  `O_NOFOLLOW`+权限收紧 0600；`__all__` 补
+  `coordinator_deploy_window` 与队列上限常量。回归测试
+  `tests/test_gemini_round_kit.py`。注：`observe` 跳变拒绝与
+  状态文件消失报错是行为收紧，长期离线的 arbiter 需走
+  `resync()`，状态目录须持久化。
+
 - 修复 `keeper_main.py` generic 平台 `--check` 必报错：
   `platform` 段先剥离 `type`/`api_base_env`、由 env 补
   `base_url`、`paths.state` 兼容映射为 `get_state` 后再
