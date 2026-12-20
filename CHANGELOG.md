@@ -33,7 +33,8 @@
   按无效状态处理；**行为变更**：此前能被接受的
   远期 seq 跳变心跳现在被拒，防一次坏心跳把 seq
   抬到合法 keeper 永远 stale）。README 目录加
-  生产教训链接。
+  生产教训链接。补跑测试确认：Python 142 项 OK
+  （skipped=1）、sentinel 14/14、模拟 exit 0。
 
 - 同步开箱版（ready）同源审查修复（框架版 API 保持精简）：
   `FencingArbiter.observe` 拒绝跳变令牌（默认 >1024，防伪造
