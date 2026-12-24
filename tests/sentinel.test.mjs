@@ -307,3 +307,29 @@ test("stale recovery clears consecutiveFailures; invalid seq state ignored", asy
   const r = await tick(env);
   assert.equal(r.reason, "no_state");
 });
+
+test("platformStatus stale variant keeps marker; unknown enum rejects packet", async () => {
+  const { env, store } = makeEnv({ SENTINEL_MODE: "probe_only" });
+  stubFetch(async () => new Response(JSON.stringify({ ok: true }),
+    { status: 200, headers: { "content-type": "application/json" } }));
+  const post = (body) => worker.fetch(new Request("https://sentinel.invalid/heartbeat", {
+    method: "POST", headers: { "x-sentinel-token": "test-token-not-real" },
+    body: JSON.stringify(body) }), env);
+  // down-stale is accepted but stored with its stale marker, never
+  // compressed into a realtime "down".
+  await heartbeat(env, { dutyId: "machine-a", nextDutyId: "machine-b",
+    fence: 1, seq: 1, platformStatus: "down-stale" });
+  let state = store.get("sentinel-state-v1");
+  assert.equal(state.platformStatus, "down");
+  assert.equal(state.platformStatusStale, true);
+  // Healthy probe + stale down must not read as status-lag realtime down.
+  const result = await tick(env);
+  assert.equal(result.reason, "duty_healthy");
+  // Unknown enum: whole packet rejected, state untouched.
+  assert.equal((await post({ dutyId: "machine-a", nextDutyId: "machine-b",
+    fence: 1, seq: 2, platformStatus: "exploded" })).status, 400);
+  assert.equal((await post({ dutyId: "machine-a", nextDutyId: "machine-b",
+    fence: 1, seq: 2, platformStatus: "exploded-stale" })).status, 400);
+  state = store.get("sentinel-state-v1");
+  assert.equal(state.seq, 1);
+});

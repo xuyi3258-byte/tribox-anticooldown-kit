@@ -77,6 +77,18 @@ both hit the cap together. Two iron rules follow:
 - **Feasibility formulas** (resting window > idle threshold + prewarm +
   margin; cooldown coverable by the others; PAD absorbs scheduler
   jitter) — checkable in code via `scheduler.rotation_feasibility`.
+- **Production-repair decision helpers** (pure functions in
+  `src/scheduler.py`; see `docs/production-lessons.md` items 12-17,
+  Chinese, incl. verification status): inventory completeness
+  (optional `expected_machine_ids` contract in `load_config`),
+  pending-push reconciliation before resend (peer record epoch >=
+  owed clears without resending; parse failure never clears; no
+  peer probing outside handover/effective-duty), multi-signature
+  alert dedup decision (persistence/channel not included),
+  just-woken unreachable alert grace, observation-only window
+  counters (runtime emits `status_fetch_failed` only), and stale
+  status-enum handling (never compressed into realtime; unknown
+  enums reject the whole packet).
 - **Cold recovery** after a long API outage: freeze one tick, reconcile
   against platform state, rebuild phases from reality, bump the fence,
   then resume rotation. Never replay the pre-outage timetable blindly.

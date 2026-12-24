@@ -78,6 +78,9 @@ def cmd_init(args) -> int:
         "_comment": "Replace placeholders. Secrets ONLY in .env, never here.",
         "platform": {"type": args.platform},
         "machines": machines,
+        # Completeness contract: load_config refuses a node list
+        # missing one of these instead of running degraded.
+        "expected_machine_ids": [m["id"] for m in machines],
         "shift_minutes": 180, "run_cap_minutes": 120,
         "idle_pause_minutes": 30, "cooldown_minutes": 60,
         "prewarm_minutes": 5,

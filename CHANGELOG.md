@@ -5,6 +5,41 @@
 
 ## Unreleased
 
+- 巡检修复经验回补（框架层小件 + 文档第 12–17 条，脱敏）：
+  `src/scheduler.py` 新增纯决策/校验函数——
+  `inventory_completeness`（清单缺一台判 degraded；
+  receiver 自机+对方齐全合法、只有自机缺对方才告警）、
+  `pending_reconcile_decision`（补推前比对对方 pushRecords
+  `generatedAt` epoch，对方 ≥ 欠账清账不重发、解析失败
+  不清账、交班窗/对方 effective duty 外不探对方）、
+  `alert_dedup_decision`（多签名独立 `last_notified`，
+  只在明确健康时清零，未检查/休眠/不可达保留不重复
+  通知，告警带详情；**持久化与通知通道未实现**，调用方
+  自备）、`unreachable_alert_decision`（刚唤醒 3 分钟
+  宽限只记日志，超宽限或连续两轮告警带持续时长，不改
+  接管逻辑）、`ObservationCounters`（窗内计数只观测；
+  runtime 只发出 `status_fetch_failed` 并在 tick 结果带
+  `observations`，`pad_probe_failed`/`eff_unconfirmed`
+  为预留名、本仓未发出）、`parse_status_enum`
+  （`collision-stale` 不压缩成实时 `collision`、附 stale
+  标记，未知枚举抛错整包拒收）。哨兵心跳
+  `platformStatus` 接受已知状态 `-stale` 变体并存
+  `platformStatusStale`，stale down 不按实时 down 驱动
+  唤醒，未知枚举整包 400；runtime 心跳改发值班机状态
+  枚举字符串（此前发 dict 与哨兵契约不一致、会被整包
+  拒绝）。`load_config` 新增可选 `expected_machine_ids`
+  完整性契约（声明后与 `machines[]` 不一致即拒绝加载；
+  `--init` 默认写入，旧配置不写不受影响——**行为变更**
+  仅限声明了该字段的配置）。验证状态如实标注于
+  `docs/production-lessons.md`：来源系统本地测试+模拟
+  已过、单机部署后 config degraded 转 false、告警去重
+  notify true→false 实测；跨交班/唤醒周期验收尚未
+  完成，待周期验证项逐条标注。本仓补跑：Python
+  161 项 OK（skipped=1，新增
+  `tests/test_production_repair_lessons.py` 19 项）、
+  sentinel 15/15、`sim/sim_n.py` 与 `sim/extreme.py`
+  均 exit 0 且结果文件无变化。
+
 - 生产通用改进脱敏同步：新增 `docs/production-lessons.md`
   （框架版摘录，来自真实三机生产审计第 5–9 轮的通用
   教训，已脱敏、架构不同处只给原则不给代码）：fence

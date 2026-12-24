@@ -29,6 +29,8 @@
       "role": "coordinator"
     }
   ],
+  "expected_machine_ids": ["machine-a", "machine-b", "machine-c"],
+  "_expected_machine_ids_comment": "Optional completeness contract: load_config refuses to start if machines[] is missing one of these (or carries an unexpected id), instead of running permanently degraded. Update it whenever you add/remove a machine.",
   "_machines_comment": "account is the ACCOUNT_<LABEL> env prefix owning this machine (one provider account per machine is the usual free-tier shape); API keys come from environment variables only, never this file.",
   "pad_skip": {
     "_comment": "pad_minutes: hand over this long before the run cap. guard_minutes: coordinator heavy work only in the middle of a shift, this far from either handover.",

@@ -27,13 +27,15 @@ from typing import Any, Callable, Optional
 
 try:
     from .keeper import Keeper
-    from .scheduler import (FencingArbiter, _atomic_write_json, _file_lock,
+    from .scheduler import (FencingArbiter, ObservationCounters,
+                            _atomic_write_json, _file_lock,
                             eff_duty_minutes, load_config,
                             rotation_feasibility)
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from keeper import Keeper
-    from scheduler import (FencingArbiter, _atomic_write_json, _file_lock,
+    from scheduler import (FencingArbiter, ObservationCounters,
+                           _atomic_write_json, _file_lock,
                            eff_duty_minutes, load_config,
                            rotation_feasibility)
 
@@ -136,6 +138,9 @@ class KeeperRunner:
         self._token: Optional[int] = None
         self._seq = self._load_seq()
         self._last_entry: Optional[tuple] = None
+        # Observation only: soft-failure window counts for operators.
+        # Never read back into plan/execute decisions.
+        self.observations = ObservationCounters()
         self.keeper = Keeper(
             adapter, prewarm_minutes=cfg.get("prewarm_minutes", 5),
             state_path=str(self.state_dir / "keeper.json"),
@@ -174,7 +179,9 @@ class KeeperRunner:
                              anchor_epoch=self.anchor,
                              now=self.clock() if now is None else now)
 
-    def read_states(self) -> tuple[dict[str, Optional[str]], bool]:
+    def read_states(self, now: Optional[float] = None
+                    ) -> tuple[dict[str, Optional[str]], bool]:
+        at = self.clock() if now is None else now
         states: dict[str, Optional[str]] = {}
         api_ok = True
         get_all = getattr(self.adapter, "get_all_states", None)
@@ -190,6 +197,7 @@ class KeeperRunner:
                 else:
                     states[mid] = None
                     api_ok = False
+                    self.observations.record("status_fetch_failed", at)
             return states, api_ok
         for mid in self.service_ids:
             try:
@@ -201,13 +209,14 @@ class KeeperRunner:
             else:
                 states[mid] = None
                 api_ok = False
+                self.observations.record("status_fetch_failed", at)
         return states, api_ok
 
     def tick(self, now: Optional[float] = None) -> dict[str, Any]:
         now = self.clock() if now is None else now
         slot = self.slot(now)
         token = self._ensure_token()
-        states, api_ok = self.read_states()
+        states, api_ok = self.read_states(now)
         decisions = self.keeper.plan(
             api_ok=api_ok, states=states, duty_id=slot.duty_id,
             next_duty_id=slot.next_duty_id, prev_duty_id=slot.prev_duty_id,
@@ -234,6 +243,7 @@ class KeeperRunner:
             "fence": token, "plan": plan, "executed": executed,
             "shadow": not self.execute_enabled,
             "minutes_until_handover": round(slot.minutes_until_handover, 2),
+            "observations": self.observations.counts(now),
         }
         log.info("tick duty=%s states=%s api_ok=%s plan=%s executed=%s shadow=%s",
                  slot.duty_id, states, api_ok, plan, executed,
@@ -258,7 +268,9 @@ class KeeperRunner:
         body = {
             "dutyId": slot.duty_id, "nextDutyId": slot.next_duty_id,
             "fence": token, "seq": self._next_seq(),
-            "platformStatus": {k: v for k, v in states.items() if v},
+            # Sentinel contract: platformStatus is the DUTY machine's
+            # status enum string (unknown enum = whole packet 400).
+            "platformStatus": states.get(slot.duty_id) or "unknown",
             "dutyResumedAt": int(self.clock())
             if states.get(slot.duty_id) == "running" else None,
         }

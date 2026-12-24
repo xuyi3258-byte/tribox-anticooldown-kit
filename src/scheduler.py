@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import datetime
 import fcntl
 import glob as _glob
 import math
@@ -49,6 +50,14 @@ __all__ = [
     "coordinator_deploy_window",
     "should_pad_handover",
     "may_touch",
+    "inventory_completeness",
+    "parse_generated_at_epoch",
+    "pending_reconcile_decision",
+    "alert_dedup_decision",
+    "unreachable_alert_decision",
+    "ObservationCounters",
+    "OBSERVATION_COUNTER_NAMES",
+    "parse_status_enum",
     "refresh_plan",
     "RefreshEpoch",
     "FencingArbiter",
@@ -258,6 +267,19 @@ def load_config(path: str | Path, *, allow_placeholders: bool = False) -> dict[s
         base = str(sentinel.get("base_url") or "")
         if not base.startswith("https://") or "example." in base:
             raise ValueError("sentinel.enabled needs a real https base_url")
+    # Optional completeness contract: when the operator declares the
+    # full expected inventory, a node list missing one machine (or
+    # carrying an unexpected one) is a config error at load time,
+    # not a permanently-degraded runtime discovered weeks later.
+    # Absent field = legacy behaviour (no inventory to check against).
+    if "expected_machine_ids" in data:
+        expected = data["expected_machine_ids"]
+        check = inventory_completeness(expected, [m["id"] for m in machines])
+        if check["degraded"]:
+            raise ValueError(
+                "config.expected_machine_ids does not match "
+                f"config.machines: {'; '.join(check['problems'])}")
+        out["expected_machine_ids"] = list(expected)
     out["machine_to_account"] = {
         m["id"]: m["account"] for m in machines if m.get("account")}
     out["sentinel_machines"] = [
@@ -618,6 +640,351 @@ def may_touch(
     if minutes_until_own_shift is None:
         return False
     return 0.0 <= minutes_until_own_shift <= prewarm_minutes
+
+
+# ---------------------------------------------------------------------------
+# Production-repair decision helpers (pure; no I/O, no alert channel)
+#
+# Small framework-level pieces distilled from a real multi-machine
+# rotation system's repair round.  They decide; they do not persist,
+# notify, probe or resend -- callers own storage/channels/transport,
+# and must still honour may_touch / Fail-Closed before any probe.
+# ---------------------------------------------------------------------------
+
+def _id_list(value: Any) -> Optional[list[str]]:
+    """A list/tuple of non-empty trimmed strings, else None."""
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        return None
+    out = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip() or item != item.strip():
+            return None
+        out.append(item)
+    return out
+
+
+def inventory_completeness(expected_ids: Any, actual_ids: Any) -> dict[str, Any]:
+    """Is an inventory (node list, receiver list, ...) complete?
+
+    A node list missing one machine must read as degraded, loudly
+    and persistently, until fixed -- silently rotating over the
+    remaining machines hides the loss.  The same check applies to
+    per-node receiver lists: expected ``[self, peer]`` with both
+    present is complete and legal (a node receiving its own pushes
+    is not an error); ``[self]`` alone is degraded because the peer
+    receiver is missing.  Unexpected ids and duplicates are also
+    degraded: they mean the two sides disagree about the inventory.
+    Malformed input is degraded, never an exception -- this feeds
+    alerting paths, which must report, not crash.
+    """
+    expected, actual = _id_list(expected_ids), _id_list(actual_ids)
+    problems: list[str] = []
+    if expected is None or not expected:
+        problems.append("expected inventory missing or malformed")
+        expected = []
+    if actual is None:
+        problems.append("actual inventory malformed")
+        actual = []
+    duplicates = sorted({x for x in actual if actual.count(x) > 1}
+                        | {x for x in expected if expected.count(x) > 1})
+    if duplicates:
+        problems.append(f"duplicate ids: {', '.join(duplicates)}")
+    missing = [x for x in expected if x not in actual]
+    unexpected = [x for x in actual if x not in expected]
+    if missing:
+        problems.append(f"missing ids: {', '.join(missing)}")
+    if unexpected:
+        problems.append(f"unexpected ids: {', '.join(unexpected)}")
+    return {"degraded": bool(problems), "complete": not problems,
+            "missing": missing, "unexpected": unexpected,
+            "duplicates": duplicates, "problems": problems}
+
+
+def parse_generated_at_epoch(value: Any) -> Optional[float]:
+    """Parse a ``generatedAt``-style timestamp to epoch seconds.
+
+    Accepts epoch seconds, epoch milliseconds (>1e11), numeric
+    strings, and ISO-8601 strings (naive = UTC).  Anything else --
+    bool, NaN/inf, negative, unparseable text -- returns None so
+    callers can Fail-Closed instead of comparing garbage.  Compare
+    the returned numbers, never the raw strings (lesson: manifest
+    timestamps compare as epoch, strings only display).
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value) if _is_finite_number(value) else None
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            number = float(text)
+            if not math.isfinite(number):
+                return None
+        except ValueError:
+            try:
+                parsed = datetime.datetime.fromisoformat(
+                    text.replace("Z", "+00:00").replace("z", "+00:00"))
+            except ValueError:
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+            number = parsed.timestamp()
+    else:
+        return None
+    if number is None or number < 0:
+        return None
+    return number / 1000.0 if number > 1e11 else number
+
+
+def pending_reconcile_decision(
+    owed_generated_at: Any,
+    peer_push_records: Any,
+    *,
+    in_handover_window: bool = False,
+    peer_is_effective_duty: bool = False,
+) -> dict[str, Any]:
+    """Reconcile one owed (pending) push against the peer's records
+    BEFORE resending it.
+
+    If the peer already holds a push record at or after the owed
+    item's ``generatedAt`` epoch, the debt is settled: clear it,
+    do not resend (a blind resend can roll the peer backwards).
+    Peer behind the owed epoch (or holding no records) -> resend.
+    Any parse failure -> keep the debt untouched this round:
+    clearing on unparseable evidence loses the push silently.
+
+    Probing the peer for its records is itself gated: only inside
+    a handover window or when the peer is the effective-duty
+    machine may the caller fetch peer status at all.  Outside that,
+    this returns ``wait`` and ignores any records passed in --
+    never probe a resting machine to settle bookkeeping.
+
+    ``peer_push_records`` is a list of mappings carrying
+    ``generatedAt`` (or a mapping with a ``pushRecords`` list).
+    Actions: ``clear`` / ``resend`` / ``keep`` / ``wait``.
+    """
+    base = {"clear": False, "resend": False, "probe_allowed": False,
+            "owed_epoch": None, "peer_epoch": None}
+    if in_handover_window is not True and peer_is_effective_duty is not True:
+        return {**base, "action": "wait",
+                "reason": "outside handover window and peer not "
+                          "effective duty; do not probe peer"}
+    base["probe_allowed"] = True
+    owed = parse_generated_at_epoch(owed_generated_at)
+    base["owed_epoch"] = owed
+    records = peer_push_records
+    if isinstance(records, dict):
+        records = records.get("pushRecords")
+    if owed is None or not isinstance(records, (list, tuple)):
+        return {**base, "action": "keep",
+                "reason": "owed timestamp or peer records unparseable; "
+                          "debt kept, not cleared"}
+    epochs = []
+    for record in records:
+        raw = record.get("generatedAt", record.get("generated_at")) \
+            if isinstance(record, dict) else None
+        epoch = parse_generated_at_epoch(raw)
+        if epoch is None:
+            return {**base, "action": "keep",
+                    "reason": "a peer push record is unparseable; "
+                              "debt kept, not cleared"}
+        epochs.append(epoch)
+    if not epochs:
+        return {**base, "action": "resend",
+                "reason": "peer holds no push records"}
+    peer = max(epochs)
+    base["peer_epoch"] = peer
+    if peer >= owed:
+        return {**base, "action": "clear", "clear": True,
+                "reason": "peer already at/after owed generatedAt; "
+                          "clear without resending"}
+    return {**base, "action": "resend", "resend": True,
+            "reason": "peer behind owed generatedAt"}
+
+
+# Observations an alert-dedup caller can report per signature.
+_ALERT_OBSERVATIONS = ("unhealthy", "healthy", "unchecked",
+                       "sleeping", "unreachable")
+
+
+def alert_dedup_decision(
+    last_notified: Any,
+    signature: str,
+    observation: str,
+    *,
+    now: float,
+    renotify_after_seconds: Optional[float] = None,
+    detail: Any = None,
+) -> dict[str, Any]:
+    """Multi-signature alert dedup decision (pure; caller persists).
+
+    ``last_notified`` maps each alert signature to its own
+    last-notified epoch -- signatures are independent, one fault
+    recovering never clears another's dedup state.  Rules:
+
+    * ``unhealthy`` (confirmed fault): notify unless this signature
+      was already notified (and the optional re-notify interval has
+      not elapsed); the alert carries ``detail``.
+    * ``healthy`` (explicitly checked healthy): clear ONLY this
+      signature, so a later fault is a new incident and notifies.
+    * ``unchecked`` / ``sleeping`` / ``unreachable``: retain state,
+      do not notify again, do not clear.  "We did not check" and
+      "it is asleep" are not recovery, and clearing on them makes
+      the next check re-alert the same incident.
+
+    Returns the decision plus the new ``last_notified`` mapping to
+    persist.  This is the decision helper only -- storage and the
+    notification channel are the caller's (not provided here).
+    """
+    if not isinstance(signature, str) or not signature.strip():
+        raise ValueError("alert signature must be a non-empty string")
+    if observation not in _ALERT_OBSERVATIONS:
+        raise ValueError(f"observation must be one of {_ALERT_OBSERVATIONS}")
+    if not _is_finite_number(now) or now < 0:
+        raise ValueError("now must be a finite epoch >= 0")
+    if renotify_after_seconds is not None and (
+            not _is_finite_number(renotify_after_seconds)
+            or renotify_after_seconds < 0):
+        raise ValueError("renotify_after_seconds must be finite >= 0")
+    state = dict(last_notified) if isinstance(last_notified, dict) else {}
+    previous = state.get(signature)
+    if not _is_finite_number(previous) or previous < 0:
+        previous = None  # corrupt/absent entry: rather repeat than miss
+    result = {"signature": signature, "notify": False, "cleared": False,
+              "detail": detail, "last_notified": state}
+    if observation == "healthy":
+        result["cleared"] = state.pop(signature, None) is not None
+        result["reason"] = "explicitly healthy; signature cleared"
+        return result
+    if observation != "unhealthy":
+        result["reason"] = f"{observation}: state retained, no re-notify"
+        return result
+    if previous is not None and (
+            renotify_after_seconds is None
+            or now - previous < renotify_after_seconds):
+        result["reason"] = "already notified for this signature"
+        return result
+    state[signature] = float(now)
+    result.update(notify=True, reason="confirmed unhealthy; notify")
+    return result
+
+
+def unreachable_alert_decision(
+    *,
+    woke_at: float,
+    now: float,
+    consecutive_unreachable_rounds: int,
+    first_unreachable_at: Optional[float] = None,
+    grace_seconds: float = 180.0,
+) -> dict[str, Any]:
+    """Just-woken unreachable grace (alerting layer, not wake logic).
+
+    A machine that was only just woken is usually still booting:
+    unreachable inside the grace window (default 3 minutes) is
+    log-only.  Alert when the grace is exceeded OR two consecutive
+    rounds are unreachable, and always report how long it has been
+    unreachable so the alert carries duration, not just a flag.
+    This does not change any takeover/wake decision.
+    """
+    for name, value in (("woke_at", woke_at), ("now", now),
+                        ("grace_seconds", grace_seconds)):
+        if not _is_finite_number(value) or value < 0:
+            raise ValueError(f"{name} must be finite >= 0")
+    if (isinstance(consecutive_unreachable_rounds, bool)
+            or not isinstance(consecutive_unreachable_rounds, int)
+            or consecutive_unreachable_rounds < 0):
+        raise ValueError("consecutive_unreachable_rounds must be int >= 0")
+    since = first_unreachable_at if _is_finite_number(
+        first_unreachable_at) else woke_at
+    duration = max(0.0, float(now) - float(since))
+    if consecutive_unreachable_rounds == 0:
+        return {"alert": False, "log_only": False,
+                "unreachable_for_seconds": 0.0,
+                "reason": "reachable"}
+    past_grace = float(now) - float(woke_at) > float(grace_seconds)
+    alert = past_grace or consecutive_unreachable_rounds >= 2
+    return {"alert": alert, "log_only": not alert,
+            "unreachable_for_seconds": duration,
+            "grace_remaining_seconds": max(
+                0.0, float(grace_seconds) - (float(now) - float(woke_at))),
+            "reason": ("grace exceeded" if past_grace else
+                       "two consecutive unreachable rounds" if alert
+                       else "inside just-woken grace; log only")}
+
+
+#: Observation-only counter names.  Counting these must never feed
+#: back into takeover/handover decisions; they exist so operators
+#: can see how often each soft failure happens inside a window.
+OBSERVATION_COUNTER_NAMES = ("status_fetch_failed", "pad_probe_failed",
+                             "eff_unconfirmed")
+
+
+class ObservationCounters:
+    """Sliding-window counts of soft failures, observation only.
+
+    ``record``/``counts`` are the whole interface -- deliberately
+    no decision method.  Which events a deployment actually emits
+    depends on its layers (the bundled runtime emits
+    ``status_fetch_failed``; ``pad_probe_failed`` /
+    ``eff_unconfirmed`` are reserved names for layers that probe
+    PAD / confirm effective duty, not emitted by this kit).
+    """
+
+    def __init__(self, window_seconds: float = 3600.0) -> None:
+        if not _is_finite_number(window_seconds) or window_seconds <= 0:
+            raise ValueError("window_seconds must be finite > 0")
+        self.window_seconds = float(window_seconds)
+        self._events: dict[str, list[float]] = {
+            name: [] for name in OBSERVATION_COUNTER_NAMES}
+        self._lock = threading.Lock()
+
+    def record(self, name: str, at: float) -> None:
+        if name not in self._events:
+            raise ValueError(f"unknown observation counter {name!r}")
+        if not _is_finite_number(at) or at < 0:
+            raise ValueError("at must be a finite epoch >= 0")
+        with self._lock:
+            self._events[name].append(float(at))
+            self._prune_locked(float(at))
+
+    def _prune_locked(self, now: float) -> None:
+        cutoff = now - self.window_seconds
+        for name, stamps in self._events.items():
+            self._events[name] = [t for t in stamps if t > cutoff]
+
+    def counts(self, now: float) -> dict[str, Any]:
+        if not _is_finite_number(now) or now < 0:
+            raise ValueError("now must be a finite epoch >= 0")
+        with self._lock:
+            self._prune_locked(float(now))
+            return {"window_seconds": self.window_seconds,
+                    **{name: len(stamps)
+                       for name, stamps in self._events.items()}}
+
+
+def parse_status_enum(value: Any, known_statuses: Iterable[str]) -> dict[str, Any]:
+    """Parse a status enum, preserving ``-stale`` variants.
+
+    ``collision-stale`` must never be compressed into ``collision``
+    and reported as a live collision: either the enum carries the
+    stale variant itself, or the mapping attaches a stale marker.
+    This returns both -- ``status`` plus ``stale``/``realtime`` --
+    and callers must honour the marker.  An unknown enum raises:
+    reject the whole packet, never pass the unknown value through
+    or silently drop just that field (the rest of the packet was
+    produced by a version whose semantics you do not know).
+    """
+    known = [s for s in known_statuses if isinstance(s, str) and s]
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"unknown status enum {value!r}; reject packet")
+    if value in known:
+        stale = value.endswith("-stale") and value[:-6] in known
+        return {"status": value, "stale": stale,
+                "realtime": not stale, "raw": value}
+    if value.endswith("-stale") and value[:-6] in known:
+        return {"status": value[:-6], "stale": True,
+                "realtime": False, "raw": value}
+    raise ValueError(f"unknown status enum {value!r}; reject packet")
 
 
 def _fsync_dir_best_effort(directory: Path) -> None:

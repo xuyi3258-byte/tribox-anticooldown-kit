@@ -189,6 +189,7 @@ async function readState(env) {
           || (Number.isSafeInteger(s.consecutiveFailures) && s.consecutiveFailures >= 0))
       && (s.dutyResumedAt == null || Number.isFinite(s.dutyResumedAt))
       && (s.lastWakeAttemptAt == null || Number.isFinite(s.lastWakeAttemptAt))
+      && (s.platformStatusStale == null || typeof s.platformStatusStale === "boolean")
   );
   if (!valid.length) return null;
   valid.sort((a, b) =>
@@ -348,7 +349,10 @@ async function scheduledTick(env) {
   // Platform says down/suspended?  Verify against the health endpoint
   // before believing it -- status can lag, and a needless wake aligns
   // two run clocks.
-  const platformSaysDown = state.platformStatus === "down" || state.platformStatus === "suspended";
+  // A stale down/suspended is not a realtime down: never let it
+  // drive wake decisions as if it were current.
+  const platformSaysDown = !state.platformStatusStale &&
+    (state.platformStatus === "down" || state.platformStatus === "suspended");
   const healthy = await dutyHealthy(duty);
   if (healthy) {
     if (state.consecutiveFailures || state.needsWake) {
@@ -490,10 +494,25 @@ export default {
         return text("seq must be a non-negative integer within cap", 400);
       }
       const PLATFORM_STATUSES = ["running", "suspended", "cooldown", "down", "unknown"];
-      if (body.platformStatus != null &&
-          (typeof body.platformStatus !== "string" || body.platformStatus.length > 32 ||
-           !PLATFORM_STATUSES.includes(body.platformStatus))) {
-        return text("bad platformStatus", 400);
+      // A "-stale" variant (e.g. "down-stale") is a DIFFERENT fact
+      // from the live status: keep the stale marker instead of
+      // compressing it into the base enum and acting as if it were
+      // realtime.  Unknown enums reject the WHOLE packet (400) --
+      // never pass them through or drop just the field.
+      let platformStatus = "unknown";
+      let platformStatusStale = false;
+      if (body.platformStatus != null) {
+        const raw = body.platformStatus;
+        const staleBase = typeof raw === "string" && raw.endsWith("-stale")
+          ? raw.slice(0, -6) : null;
+        if (typeof raw !== "string" || raw.length > 32 ||
+            !(PLATFORM_STATUSES.includes(raw) ||
+              (staleBase && staleBase !== "unknown" &&
+               PLATFORM_STATUSES.includes(staleBase)))) {
+          return text("bad platformStatus", 400);
+        }
+        platformStatus = staleBase || raw;
+        platformStatusStale = Boolean(staleBase);
       }
       const current = await readState(env);
       if (current && body.fence < current.fence) {
@@ -545,7 +564,8 @@ export default {
         nextDutyId: body.nextDutyId || null,
         fence: body.fence,
         seq: body.seq,
-        platformStatus: body.platformStatus || "unknown",
+        platformStatus,
+        platformStatusStale,
         // Clamp to now: a keeper clock running ahead of the Worker
         // must not push dutyResumedAt into the future and stretch
         // the cold-start tolerance (delaying a needed wake).

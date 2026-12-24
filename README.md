@@ -112,6 +112,7 @@ python3 examples/keeper_main.py --execute
 - **fencing token 单调仲裁**：只有持有当前 token 的协调者能发令；旧 token 一律拒绝；超过上限的 token 视为损坏/伪造直接拒绝、绝不采纳（采纳了会把所有合法执行者锁死）。
 - **pending 部署队列**：新部署只 supersede **同一 target** 的待办，不动其他 target；队列**永不截断**（截断 = 静默丢部署，要限长就告警，不要丢）；原子写（唯一 tmp + fsync + rename + 目录 fsync）；文件损坏时隔离改名、空队列重启，损坏文件留作取证。
 - **heartbeat 防假活**：新鲜度要求 boot_id 一致、seq 严格递增、单调钟递增、墙钟年龄在界内。旧文件、重放的时间戳都不算活着。
+- **生产修复决策小件**（`src/scheduler.py` 纯函数，细节与验证状态见 `docs/production-lessons.md` 第 12–17 条）：配置完整性校验（清单缺一台判 degraded；`load_config` 可选 `expected_machine_ids` 契约）、pending 补推前对账清账（对方记录 epoch ≥ 欠账则清账不重发、解析失败不清账、窗口外不探对方）、告警多签名去重决策（每签名独立、只在明确健康时清零；持久化与通知通道未实现，调用方自备）、刚唤醒 unreachable 3 分钟告警宽限、观测窗内计数（只观测不改接管；runtime 只发出 `status_fetch_failed`，其余两类为预留名）、stale 状态枚举不压缩成实时状态且未知枚举整包拒收。
 
 同一架构的 Mermaid 版（GitHub 原生渲染，手机端不折行；上图 ASCII 保留给纯文本环境）：
 
@@ -383,6 +384,7 @@ keeper 是唯一能 resume/suspend 的执行者，它自己必须相对常驻，
 | 字段 | 含义 |
 |---|---|
 | `machines[]` | `id`（占位 `machine-a/b/c`）、`account`（所属账号的 `ACCOUNT_<LABEL>` env 前缀，如 `A`）、`role`（`service` / `coordinator`）、`base_url`（占位 `example.com`） |
+| `expected_machine_ids` | 可选完整性契约：声明后必须与 `machines[]` 的 id 集合完全一致，缺一台/多一台 `load_config` 直接拒绝（`--init` 默认写入；增删机器同步更新）。不写则不校验 |
 | `platform` | 通用平台对接段：接口地址/路径/鉴权/状态映射在这里改，不必改调度代码；密钥本身不写这里，只在 `.env` 里按账号填 |
 | `shift_minutes` | 名义班长（示例 180） |
 | `idle_pause_minutes` | 平台闲置暂停阈值（示例 30） |
@@ -448,7 +450,7 @@ sim/sim_n.py          N=2/3/4/5 极端模拟 (种子固定可复现)
 sim/RESULTS.md        模拟结果表与解读
 tests/                单元测试 (python -m unittest discover -s tests)
 docs/deployment.md    部署清单: keeper 放置/入口层/影子验收/冷恢复
-docs/production-lessons.md  生产教训: 真实三机审计第 5-9 轮通用教训 (脱敏摘录, 只给原则)
+docs/production-lessons.md  生产教训: 真实三机审计与巡检修复通用教训 (脱敏摘录; 框架小件+原则, 含验证状态标注)
 examples/keeper_main.py  开箱入口: --init / --check / 影子主循环·--once / --execute
 examples/deploy/      Docker / systemd / cron 常驻模板 + 哨兵一键部署脚本 (默认 probe_only)
 CHANGELOG.md / SECURITY.md / README.en.md  变更记录 / 安全说明 / 英文版
